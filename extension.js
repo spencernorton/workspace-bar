@@ -7,10 +7,12 @@
 
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
-import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -20,9 +22,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {
     accentPill,
     buildWorkspaceModel,
-    fractionalWorkspaceIndex,
-    mixColour,
-    pillRectAt,
+    motionBlurDistance,
     workspaceAccessibleName,
 } from './model.js';
 import {WorkspacesMenu} from './workspacesMenu.js';
@@ -31,17 +31,10 @@ import {WorkspacesMenu} from './workspacesMenu.js';
 // opacity. Only the name: the focus ring and the hover stay at full strength.
 const EMPTY_OPACITY = 166;
 
-// A workspace switch is one rigid slide of the whole desktop, so the next
-// workspace reads as already open beside this one rather than conjured up.
-// 360 ms gives the eye time to follow the travel — about 43 frames at
-// 120 Hz — and this gentle ease-out starts slower than stock GNOME's, so
-// the first frame is a small step rather than a jump, then settles without
-// a snap. Nothing stretches or lags: windows, wallpaper and the top-bar
-// pill all follow this one progress (see WorkspaceBar's pill flight).
+// Keep GNOME's slide and give it a short acceleration before it eases to rest.
 const WORKSPACE_ANIMATION_DURATION = 360;
-const WORKSPACE_ANIMATION_MODE = Clutter.AnimationMode.CUBIC_BEZIER;
-const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.25, y: 0.90});
-const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.25, y: 1.0});
+const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.28, y: 0.08});
+const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.20, y: 1.0});
 
 class WorkspaceButton extends St.Button {
     static {
@@ -49,178 +42,36 @@ class WorkspaceButton extends St.Button {
     }
 
     constructor() {
-        // Two stacked labels: base inactive theme label and active-colored
-        // overlay label, crossfaded purely via GPU opacity during pill flight
-        // so 120 Hz workspace switches trigger zero inline CSS re-parsing.
         const label = new St.Label();
-        const activeLabel = new St.Label({visible: false, opacity: 0});
-        const labelStack = new St.Widget({
-            layout_manager: new Clutter.BinLayout(),
-        });
-        labelStack.add_child(label);
-        labelStack.add_child(activeLabel);
-
-        const pillStack = new St.Widget({
-            layout_manager: new Clutter.BinLayout(),
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-
-        const pillBg = new St.Widget({
-            style_class: 'workspace-bar-pill workspace-bar-pill-bg',
-            reactive: false,
-            can_focus: false,
-            x_expand: true,
-            y_expand: true,
-            x_align: Clutter.ActorAlign.FILL,
-            y_align: Clutter.ActorAlign.FILL,
-        });
-        pillBg.set_pivot_point(0.5, 0.5);
-
-        const labelBin = new St.Bin({
-            style_class: 'workspace-bar-pill',
-            x_expand: true,
-            y_expand: true,
-            x_align: Clutter.ActorAlign.FILL,
-            y_align: Clutter.ActorAlign.FILL,
-            child: labelStack,
-        });
-
-        pillStack.add_child(pillBg);
-        pillStack.add_child(labelBin);
-
         super({
             style_class: 'workspace-bar-button',
             accessible_role: Atk.Role.PUSH_BUTTON,
             can_focus: true,
             track_hover: true,
-            child: pillStack,
+            child: new St.Bin({
+                style_class: 'workspace-bar-pill',
+                y_align: Clutter.ActorAlign.CENTER,
+                child: label,
+            }),
         });
-
         this._label = label;
-        this._activeLabel = activeLabel;
-        this._pillBg = pillBg;
-        this._labelBin = labelBin;
-        this._appliedPillBgStyle = null;
-        this._appliedFgStyle = null;
-        this._baseOpacity = 255;
     }
 
-    // This button's pill box in the bar's shared coordinates (the button's
-    // allocation plus the stack's within it), for the bar's pill flight.
-    pillAllocation() {
-        const stack = this.child;
-        return {x: this.x + stack.x, width: stack.width};
-    }
-
-    // Draw this button's pill background at `rect` (shared coordinates) by
-    // translating and widening it from its own box: the pill itself moves,
-    // at exactly its drawn size, so it neither stretches nor squashes.
-    showPillAt(rect, pillBgStyle) {
-        const own = this.pillAllocation();
-        if (!(own.width > 0) || !(rect.width > 0))
-            return;
-        if (this._appliedPillBgStyle !== pillBgStyle) {
-            this._pillBg.style = pillBgStyle;
-            this._appliedPillBgStyle = pillBgStyle;
-        }
-        this._pillBg.set_pivot_point(0.5, 0.5);
-        this._pillBg.translation_x =
-            (rect.x + rect.width * 0.5) - (own.x + own.width * 0.5);
-        this._pillBg.translation_y = 0;
-        this._pillBg.set_scale(rect.width / own.width, 1.0);
-    }
-
-    clearPillTransform() {
-        this._pillBg.translation_x = 0;
-        this._pillBg.translation_y = 0;
-        this._pillBg.set_scale(1.0, 1.0);
-    }
-
-    hidePill() {
-        if (this._appliedPillBgStyle !== null) {
-            this._pillBg.style = null;
-            this._appliedPillBgStyle = null;
-        }
-        this.clearPillTransform();
-    }
-
-    prepareFlightForeground(pillFgStyle) {
-        if (this._appliedFgStyle !== pillFgStyle) {
-            this._activeLabel.style = pillFgStyle;
-            this._appliedFgStyle = pillFgStyle;
-        }
-    }
-
-    // Pure GPU opacity crossfade between inactive and active label colours —
-    // zero CSS re-parsing per frame during 120 Hz workspace switches.
-    setActiveMix(closeness) {
-        if (closeness <= 0) {
-            if (this._activeLabel.visible)
-                this._activeLabel.visible = false;
-            this._activeLabel.opacity = 0;
-            this._label.opacity = this._baseOpacity;
-            return;
-        }
-        if (!this._activeLabel.visible)
-            this._activeLabel.visible = true;
-        if (closeness >= 1) {
-            this._activeLabel.opacity = 255;
-            this._label.opacity = 0;
-            return;
-        }
-        this._activeLabel.opacity = Math.round(255 * closeness);
-        this._label.opacity = Math.round(this._baseOpacity * (1 - closeness));
-    }
-
-    sync(state, pillBgStyle, pillFgStyle, inFlight = false) {
-        if (this._label.text !== state.label) {
+    sync(state, pillBgStyle, pillFgStyle) {
+        if (this._label.text !== state.label)
             this._label.text = state.label;
-            this._activeLabel.text = state.label;
-        }
         this.accessible_name = workspaceAccessibleName(state);
         this.visible = state.visible;
-        this._baseOpacity = state.empty ? EMPTY_OPACITY : 255;
 
-        if (this._appliedFgStyle !== pillFgStyle) {
-            this._activeLabel.style = pillFgStyle;
-            this._appliedFgStyle = pillFgStyle;
-        }
-
-        // While a pill flight runs it owns the pill and label opacity, frame
-        // by frame from the desktop's progress; it settles through a final
-        // sync with the flight over. Everything else still updates.
-        if (!inFlight) {
-            this.clearPillTransform();
-            if (state.active) {
-                if (this._appliedPillBgStyle !== pillBgStyle) {
-                    this._pillBg.style = pillBgStyle;
-                    this._appliedPillBgStyle = pillBgStyle;
-                }
-                this._activeLabel.visible = true;
-                this._activeLabel.opacity = 255;
-                this._label.remove_all_transitions();
-                this._label.opacity = 0;
-            } else {
-                if (this._appliedPillBgStyle !== null) {
-                    this._pillBg.style = null;
-                    this._appliedPillBgStyle = null;
-                }
-                this._activeLabel.visible = false;
-                this._activeLabel.opacity = 0;
-                const targetOpacity = this._baseOpacity;
-                if (this._label.opacity !== targetOpacity) {
-                    if (this.is_mapped()) {
-                        this._label.ease({
-                            opacity: targetOpacity,
-                            duration: WORKSPACE_ANIMATION_DURATION,
-                            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-                        });
-                    } else {
-                        this._label.opacity = targetOpacity;
-                    }
-                }
-            }
-        }
+        // Selection belongs to the workspace manager. Neither a passing
+        // workspace nor a cancelled animation can repaint another name.
+        const background = state.active ? pillBgStyle : null;
+        const foreground = state.active ? pillFgStyle : null;
+        if (this.child.style !== background)
+            this.child.style = background;
+        if (this._label.style !== foreground)
+            this._label.style = foreground;
+        this._label.opacity = state.empty && !state.active ? EMPTY_OPACITY : 255;
     }
 }
 
@@ -246,11 +97,6 @@ class WorkspaceBar extends PanelMenu.Button {
         this._mutterSettings = new Gio.Settings({schema_id: 'org.gnome.mutter'});
         this.add_style_class_name('workspace-bar');
         this.setMenu(new WorkspacesMenu(this, this._wmSettings));
-
-        // The pill flight: while a switch runs, the desktop's progress drives
-        // the pill between buttons (see setPillFraction). Null at rest.
-        this._pillFlight = null;
-        this.connect('destroy', () => (this._pillFlight = null));
 
         this._box = new St.BoxLayout({reactive: true});
         this._box.connect('button-press-event', (_actor, event) => {
@@ -280,8 +126,6 @@ class WorkspaceBar extends PanelMenu.Button {
     }
 
     _rebuild() {
-        // The flight's button boxes are about to stop existing.
-        this._pillFlight = null;
         this._box.destroy_all_children();
 
         const manager = global.workspace_manager;
@@ -307,11 +151,6 @@ class WorkspaceBar extends PanelMenu.Button {
         if (buttons.length !== manager.n_workspaces)
             return;
 
-        // A flight whose switch is gone (finished another way, or the
-        // controller torn down mid-switch) must not own the pill forever.
-        if (this._pillFlight && !Main.wm?._workspaceAnimation?._switchData)
-            this._pillFlight = null;
-
         const activeIndex = manager.get_active_workspace_index();
 
         const model = buildWorkspaceModel({
@@ -329,203 +168,153 @@ class WorkspaceBar extends PanelMenu.Button {
         const pillBgStyle = `background-color: rgb(${background});`;
         const pillFgStyle = `color: rgb(${foreground});`;
 
-        const inFlight = this._pillFlight !== null;
         buttons.forEach((button, index) =>
-            button.sync(model[index], pillBgStyle, pillFgStyle, inFlight));
+            button.sync(model[index], pillBgStyle, pillFgStyle));
+    }
+}
+
+const WorkspaceMotionBlur = GObject.registerClass(
+class WorkspaceMotionBlur extends Shell.GLSLEffect {
+    _init() {
+        super._init();
+        this._offset = this.get_uniform_location('sampleOffset');
     }
 
-    // Begin following a switch: remember each button's box and the colours
-    // to fade between. False when there is nothing allocated to follow —
-    // the pill then simply lands with the next sync.
-    _beginPillFlight() {
-        const buttons = this._box.get_children();
-        if (!buttons.length || !this.is_mapped())
-            return false;
-
-        // A button with no allocation — the hidden trailing workspace with
-        // dynamic workspaces — borrows its nearest allocated neighbour's
-        // size and sits just past it, so one unallocated box cannot stop
-        // the pill gliding between the rest.
-        const allocated = buttons.map(button => button.pillAllocation());
-        const firstAllocated = allocated.find(rect => rect.width > 0);
-        if (!firstAllocated)
-            return false;
-        let previous = null;
-        const rects = allocated.map(rect => {
-            if (rect.width > 0 && Number.isFinite(rect.x))
-                previous = rect;
-            else if (previous)
-                return {x: previous.x + previous.width, width: previous.width};
-            else
-                return {x: firstAllocated.x, width: firstAllocated.width};
-            return rect;
-        });
-
-        const [accent] = St.ThemeContext.get_for_stage(global.stage).get_accent_color();
-        const {background, foreground} = accentPill(accent);
-        const pillBgStyle = `background-color: rgb(${background});`;
-        const pillFgStyle = `color: rgb(${foreground});`;
-        for (const button of buttons)
-            button.prepareFlightForeground(pillFgStyle);
-
-        this._pillFlight = {
-            rects,
-            pillBgStyle,
-        };
-        return true;
+    vfunc_build_pipeline() {
+        this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, 'uniform vec2 sampleOffset;', `
+            vec2 uv = cogl_tex_coord_in[0].st;
+            vec4 colour = vec4(0.0);
+            for (int i = 0; i < 12; i++) {
+                vec2 tap = clamp(uv + float(i) * sampleOffset, 0.0, 1.0);
+                colour += (12.0 - float(i)) * texture2D(cogl_sampler0, tap);
+            }
+            cogl_color_out = cogl_color_in * colour / 78.0;
+        `, true);
     }
 
-    // Put the pill at a fractional workspace index, as reported by the
-    // desktop's own progress. The nearest button carries the pill at the
-    // interpolated rect; each label crossfades its GPU opacity cleanly with
-    // zero CSS re-parsing per frame.
-    setPillFraction(fraction) {
-        if (!Number.isFinite(fraction))
-            return;
-        if (!this._pillFlight && !this._beginPillFlight())
-            return;
+    setTrail(x, y) {
+        // Twelve taps across one exposure. The strongest sample is the
+        // current position, with the remaining weight trailing behind it.
+        this.set_uniform_float(this._offset, 2, [x / 11, y / 11]);
+        this.queue_repaint();
+    }
+});
 
-        const flight = this._pillFlight;
-        const buttons = this._box.get_children();
-        if (buttons.length !== flight.rects.length) {
-            this.endPillFlight();
-            return;
+function trackMonitorMotion(monitor, bar, tracks) {
+    const vertical = global.workspace_manager.layout_rows === -1;
+    const axis = vertical ? 'y' : 'x';
+    const size = vertical ? 'height' : 'width';
+    const settings = St.Settings.get();
+    const effects = new Map();
+    const timeline = new Clutter.Timeline({actor: monitor, duration: 1000, repeat_count: -1});
+    let lastPosition = null;
+    let lastTime = 0;
+
+    // Sample actual travel once per frame. This includes RTL and a swipe
+    // reversing direction. Stop the clock when a finger rests mid-gesture.
+    timeline.connectObject('new-frame', () => {
+        const position = monitor._container[axis];
+        const now = GLib.get_monotonic_time();
+        const delta = lastPosition === null ? 0 : position - lastPosition;
+        const trail = settings.enable_animations
+            ? motionBlurDistance(delta, (now - lastTime) / 1000) : 0;
+        if (lastPosition === position)
+            timeline.stop();
+        lastPosition = position;
+        lastTime = now;
+
+        // Each texture is at most one workspace. The panel and sticky
+        // windows live outside these moving groups and stay sharp.
+        for (const workspace of monitor._workspaceGroups) {
+            let effect = effects.get(workspace);
+            const length = workspace[size];
+            const offset = position + workspace[axis];
+            if (trail && offset < length && offset > -length) {
+                if (!effect) {
+                    effect = new WorkspaceMotionBlur();
+                    workspace.add_effect_with_name('workspace-bar-motion-blur', effect);
+                    effects.set(workspace, effect);
+                }
+                effect.setTrail(vertical ? 0 : trail / length, vertical ? trail / length : 0);
+            } else if (effect) {
+                workspace.remove_effect(effect);
+                effects.delete(workspace);
+            }
         }
+    }, monitor);
 
-        const rect = pillRectAt(flight.rects, fraction);
-        const carrier = Math.min(buttons.length - 1,
-            Math.max(0, Math.round(fraction)));
+    monitor.connectObject(
+        'notify::progress', () => {
+            if (!timeline.is_playing())
+                timeline.start();
+        },
+        'destroy', () => {
+            timeline.stop();
+            tracks.delete(monitor);
+        }, bar);
 
-        buttons.forEach((button, index) => {
-            if (index === carrier)
-                button.showPillAt(rect, flight.pillBgStyle);
-            else
-                button.hidePill();
-
-            const closeness = Math.min(1, Math.max(0, 1 - Math.abs(fraction - index)));
-            button.setActiveMix(closeness);
-        });
-    }
-
-    // The switch is over, settled or cancelled: hand the pill and label
-    // colours back to a plain sync on the workspace that is active now.
-    endPillFlight() {
-        if (!this._pillFlight)
-            return;
-        this._pillFlight = null;
-        this._sync();
-    }
+    // On a normal finish GNOME destroys the monitor and its effects
+    // together. On extension disable the monitor can outlive this bar.
+    tracks.set(monitor, () => {
+        monitor.disconnectObject(bar);
+        timeline.disconnectObject(monitor);
+        timeline.stop();
+        for (const [workspace, effect] of effects)
+            workspace.remove_effect(effect);
+    });
 }
 
-// The monitor group lives for one switch. The signal also disconnects if
-// the bar is removed from the panel while that switch is still running.
-function attachPillToMonitorGroup(bar, monitorGroup, workspaceIndices) {
-    if (!monitorGroup || monitorGroup._workspaceBarPill)
-        return;
-    monitorGroup._workspaceBarPill = true;
-    monitorGroup.connectObject('notify::progress', group =>
-        bar.setPillFraction(
-            fractionalWorkspaceIndex(workspaceIndices, group.progress)), bar);
-    bar.setPillFraction(
-        fractionalWorkspaceIndex(workspaceIndices, monitorGroup.progress));
-}
-
-// GNOME's workspace animation, retimed, with the bar's pill riding the
-// same progress. Three methods are wrapped, each restored on disable:
-//
-//   animateSwitch         — keyboard, click and wheel switches: stock
-//                           GNOME with this bar's duration and curve, and
-//                           the pill attached to the primary monitor.
-//   _switchWorkspaceBegin — touchpad gestures: after GNOME prepares the
-//                           switch, attach the pill so it tracks the
-//                           fingers and the settle alike. The settle keeps
-//                           GNOME's own tracker timing; because the pill
-//                           follows progress either way, the two stay in
-//                           step without retiming the gesture.
-//   _finishWorkspaceSwitch — every ending, settled or cancelled, hands
-//                           the pill back to a plain sync.
 function installWorkspaceAnimationHook(bar) {
     const controller = Main.wm?._workspaceAnimation;
-    if (!controller || controller._workspaceBarOrig ||
-        typeof controller.animateSwitch !== 'function')
+    if (!controller || typeof controller.animateSwitch !== 'function' ||
+        typeof controller._prepareWorkspaceSwitch !== 'function')
         return null;
 
-    const orig = {
-        animateSwitch: controller.animateSwitch,
-        switchBegin: controller._switchWorkspaceBegin,
-        finishSwitch: controller._finishWorkspaceSwitch,
-    };
-    controller._workspaceBarOrig = orig;
+    const prepare = controller._prepareWorkspaceSwitch;
+    const animate = controller.animateSwitch;
+    const tracks = new Map();
+    // Keyboard, click, wheel and the already-bound swipe tracker all call
+    // this method once the Shell knows which monitors will actually move.
+    controller._prepareWorkspaceSwitch = function (...args) {
+        const previous = this._switchData;
+        const result = prepare.apply(this, args);
+        const monitors = this._switchData?.monitors;
+        if (previous || !monitors)
+            return result;
 
-    controller.animateSwitch = function (from, to, direction, onComplete) {
-        orig.animateSwitch.call(this, from, to, direction, onComplete);
+        // The primary group's completion destroys every monitor. Start it
+        // last so even a zero-duration switch can finish synchronously.
+        const primary = monitors.findIndex(group => group.index === Main.layoutManager.primaryIndex);
+        if (primary >= 0 && primary < monitors.length - 1)
+            monitors.push(monitors.splice(primary, 1)[0]);
 
-        const switchData = this._switchData;
-        if (!switchData?.monitors?.length)
-            return;
-
-        const primaryGroup = switchData.monitors.find(
-            m => m.index === Main.layoutManager.primaryIndex) ?? switchData.monitors[0];
-        const indices = (primaryGroup?._workspaceGroups ?? [])
-            .map(group => group.workspace.index());
-        if (primaryGroup && indices.length) {
-            try {
-                attachPillToMonitorGroup(bar, primaryGroup, indices);
-            } catch (err) {
-                console.error(`[workspace-bar] pill attach error: ${err}`);
-            }
+        if (St.Settings.get().enable_animations) {
+            for (const monitor of monitors)
+                trackMonitorMotion(monitor, bar, tracks);
         }
-
-        for (const monitorGroup of switchData.monitors) {
-            const transition = monitorGroup.get_transition('progress');
-            if (!transition)
-                continue;
-            transition.set_duration(WORKSPACE_ANIMATION_DURATION);
-            transition.set_progress_mode(WORKSPACE_ANIMATION_MODE);
-            transition.set_cubic_bezier_progress(
-                WORKSPACE_BEZIER_P1,
-                WORKSPACE_BEZIER_P2,
-            );
-        }
+        return result;
     };
 
-    if (typeof orig.switchBegin === 'function') {
-        controller._switchWorkspaceBegin = function (...args) {
-            const result = orig.switchBegin.apply(this, args);
-            try {
-                const baseGroup = this._switchData?.baseMonitorGroup;
-                const indices = (baseGroup?._workspaceGroups ?? [])
-                    .map(group => group.workspace.index());
-                if (baseGroup && indices.length)
-                    attachPillToMonitorGroup(bar, baseGroup, indices);
-            } catch (err) {
-                console.error(`[workspace-bar] gesture pill attach error: ${err}`);
+    controller.animateSwitch = function (...args) {
+        const result = animate.apply(this, args);
+        // A synchronous switch has already destroyed the monitor groups.
+        for (const monitor of this._switchData?.monitors ?? []) {
+            const transition = monitor.get_transition('progress');
+            if (transition) {
+                transition.set_duration(Math.round(
+                    WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor));
+                transition.set_cubic_bezier_progress(WORKSPACE_BEZIER_P1, WORKSPACE_BEZIER_P2);
             }
-            return result;
-        };
-    }
-
-    if (typeof orig.finishSwitch === 'function') {
-        controller._finishWorkspaceSwitch = function (...args) {
-            const result = orig.finishSwitch.apply(this, args);
-            try {
-                bar.endPillFlight();
-            } catch (err) {
-                console.error(`[workspace-bar] pill settle error: ${err}`);
-            }
-            return result;
-        };
-    }
+        }
+        return result;
+    };
 
     return () => {
-        if (!controller._workspaceBarOrig)
-            return;
-        controller.animateSwitch = orig.animateSwitch;
-        if (typeof orig.switchBegin === 'function')
-            controller._switchWorkspaceBegin = orig.switchBegin;
-        if (typeof orig.finishSwitch === 'function')
-            controller._finishWorkspaceSwitch = orig.finishSwitch;
-        delete controller._workspaceBarOrig;
+        controller.animateSwitch = animate;
+        controller._prepareWorkspaceSwitch = prepare;
+        for (const stop of tracks.values())
+            stop();
+        tracks.clear();
     };
 }
 

@@ -2,6 +2,11 @@
 
 All notable changes to Workspace Bar are documented here.
 
+## Unreleased
+
+- Moving windows and wallpaper pick up a short directional blur as the desktop accelerates and sharpen as it settles. Pausing or reversing a swipe follows the movement of the desktop.
+- The top bar highlights the selected workspace immediately, including when skipping several workspaces or changing direction mid-switch.
+
 ## 1.0.5 — 2026-11-27
 
 - Crossfade active and inactive workspace labels via GPU opacity on stacked `St.Label` actors during workspace switches, eliminating per-frame CSS re-parsing.
