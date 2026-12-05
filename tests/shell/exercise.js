@@ -65,6 +65,7 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
 }
 
 export async function exercise(extension, {wait, expect, phase}) {
+    expect(!St.Settings.get().enable_animations, 'Expected reduced motion for immediate switches');
     const mutter = new Gio.Settings({schema_id: 'org.gnome.mutter'});
     const wm = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
     mutter.set_boolean('dynamic-workspaces', false);

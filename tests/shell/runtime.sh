@@ -49,7 +49,8 @@ env HOME="$runtime_root" XDG_CONFIG_HOME="$runtime_root/config" \
         if [[ "$RUNTIME_SHELL_MODE" == ubuntu ]]; then
             monitors+=(--virtual-monitor 1024x768)
         fi
-        gnome-shell --mode="$RUNTIME_SHELL_MODE" --headless --wayland "${monitors[@]}" > "$1" 2>&1 &
+        # Let the test toggle enable-animations on a software renderer.
+        gnome-shell --mode="$RUNTIME_SHELL_MODE" --headless --force-animations --wayland "${monitors[@]}" > "$1" 2>&1 &
         shell_pid=$!
         trap '\''kill "$shell_pid" 2>/dev/null || true; wait "$shell_pid" 2>/dev/null || true'\'' EXIT
         for _ in $(seq 90); do
