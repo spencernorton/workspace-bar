@@ -45,7 +45,7 @@ env HOME="$runtime_root" XDG_CONFIG_HOME="$runtime_root/config" \
         gsettings set org.gnome.desktop.interface enable-animations false
         # The observer enables the test extensions in order after startup.
         gsettings set org.gnome.shell enabled-extensions "[\"runtime-probe@extensions.test\"]"
-        monitors=(--virtual-monitor 1280x800)
+        monitors=(--virtual-monitor 1280x800@144)
         if [[ "$RUNTIME_SHELL_MODE" == ubuntu ]]; then
             monitors+=(--virtual-monitor 1024x768)
         fi

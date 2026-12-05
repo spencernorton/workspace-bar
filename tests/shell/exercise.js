@@ -25,7 +25,9 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         group => group.get_effect('workspace-bar-motion-blur') !== null);
     let clickBlur = false;
     let badFrames = 0;
-    const frameId = global.stage.connect('after-paint', () => {
+    const refreshRates = new Set();
+    const frameId = global.stage.connect('after-paint', (_stage, view) => {
+        refreshRates.add(Math.round(view.get_refresh_rate()));
         if (controller._switchData?.inProgress)
             clickBlur ||= controller._switchData.monitors.some(hasBlur);
         if (!highlightMatches())
@@ -57,6 +59,9 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         await wait(400);
         expect(!controller._switchData && manager.get_active_workspace_index() === 0,
             'A cancelled swipe changed the active workspace');
+        expect(refreshRates.has(144), 'The 144 Hz monitor did not paint a frame');
+        if (monitors.length > 1)
+            expect(refreshRates.has(60), 'The 60 Hz monitor did not paint a frame');
         expect(badFrames === 0, `Highlight disagreed with selection in ${badFrames} painted frames`);
     } finally {
         global.stage.disconnect(frameId);
