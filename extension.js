@@ -186,9 +186,15 @@ class WorkspaceMotionBlur extends Shell.GLSLEffect {
         this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, 'uniform vec2 sampleOffset;', `
             vec2 uv = cogl_tex_coord_in[0].st;
             vec4 colour = vec4(0.0);
-            for (int i = 0; i < 12; i++) {
-                vec2 tap = clamp(uv + float(i) * sampleOffset, 0.0, 1.0);
-                colour += (12.0 - float(i)) * texture2D(cogl_sampler0, tap);
+            // Approximate each pair of exposure samples with one texture
+            // lookup at its weighted centre, retaining the pair's weight.
+            for (int pair = 0; pair < 6; pair++) {
+                float first = 2.0 * float(pair);
+                float firstWeight = 12.0 - first;
+                float pairWeight = 2.0 * firstWeight - 1.0;
+                float centre = first + (firstWeight - 1.0) / pairWeight;
+                vec2 tap = clamp(uv + centre * sampleOffset, 0.0, 1.0);
+                colour += pairWeight * texture2D(cogl_sampler0, tap);
             }
             cogl_color_out = cogl_color_in * colour / 78.0;
         `, true);
@@ -199,8 +205,7 @@ class WorkspaceMotionBlur extends Shell.GLSLEffect {
             return;
         this._lastX = x;
         this._lastY = y;
-        // Twelve taps across one exposure. The strongest sample is the
-        // current position, with the remaining weight trailing behind it.
+        // The twelve sample positions span eleven intervals along the trail.
         this.set_uniform_float(this._offset, 2, [x / 11, y / 11]);
         this.queue_repaint();
     }
