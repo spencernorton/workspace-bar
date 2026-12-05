@@ -42,6 +42,7 @@ need(GObject.signal_lookup("popup-menu", St.Widget) !== 0, "St.Widget::popup-men
 need(GObject.signal_lookup("clicked", St.Button) !== 0, "St.Button::clicked");
 need(GObject.signal_lookup("scroll-event", Clutter.Actor) !== 0, "Clutter.Actor::scroll-event");
 need(GObject.signal_lookup("button-press-event", Clutter.Actor) !== 0, "Clutter.Actor::button-press-event");
+need(typeof Clutter.Actor.prototype.insert_child_below === "function", "Clutter.Actor.insert_child_below");
 for (const name of ["activate", "list_windows"])
     need(typeof Meta.Workspace.prototype[name] === "function", `Meta.Workspace.${name}`);
 need(GObject.signal_lookup("window-added", Meta.Workspace) !== 0, "Meta.Workspace::window-added");
@@ -78,7 +79,8 @@ need ui/popupMenu.js 'export const Ornament '
 need ui/windowManager.js 'handleWorkspaceScroll(event) {'
 need ui/workspaceAnimation.js 'animateSwitch(from, to, direction, onComplete) {'
 need ui/workspaceAnimation.js '_prepareWorkspaceSwitch(workspaceIndices) {'
-need ui/workspaceAnimation.js 'this._workspaceGroups.push(group)'
+need ui/workspaceAnimation.js 'this.add_child(this._container)'
+need ui/workspaceAnimation.js 'this.add_child(stickyGroup)'
 need misc/animationUtils.js 'export function ensureActorVisibleInScrollView('
 echo "GNOME Shell 50 modules export what the extension imports"
 

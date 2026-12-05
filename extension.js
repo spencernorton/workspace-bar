@@ -209,14 +209,19 @@ class WorkspaceMotionBlur extends Shell.GLSLEffect {
 function trackMonitorMotion(monitor, bar, tracks) {
     const vertical = global.workspace_manager.layout_rows === -1;
     const axis = vertical ? 'y' : 'x';
-    const size = vertical ? 'height' : 'width';
     const settings = St.Settings.get();
     const container = monitor._container;
-    // GNOME sizes and places these actors when it builds the monitor group.
-    const groups = monitor._workspaceGroups.map(actor => ({
-        actor, start: actor[axis], length: actor[size], effect: null,
-    }));
+    const {width, height} = Main.layoutManager.monitors[monitor.index];
+    // Capture just the visible slide in one full-resolution texture. A live
+    // window can invalidate its workspace on every video frame. Redirecting
+    // each workspace separately also paints the parts already off screen.
+    const viewport = new Clutter.Actor({width, height, clip_to_allocation: true});
+    monitor.insert_child_below(viewport, container);
+    monitor.remove_child(container);
+    viewport.add_child(container);
+
     const timeline = new Clutter.Timeline({actor: monitor, duration: 1000, repeat_count: -1});
+    let effect = null;
     let lastPosition = null;
     let lastMove = 0;
     let trail = 0;
@@ -241,21 +246,15 @@ function trackMonitorMotion(monitor, bar, tracks) {
             lastMove = now;
         }
 
-        // Each texture is at most one workspace. The panel and sticky
-        // windows live outside these moving groups and stay sharp.
-        for (const group of groups) {
-            const {actor, start, length} = group;
-            const offset = position + start;
-            if (trail && offset < length && offset > -length) {
-                if (!group.effect) {
-                    group.effect = new WorkspaceMotionBlur();
-                    actor.add_effect_with_name('workspace-bar-motion-blur', group.effect);
-                }
-                group.effect.setTrail(vertical ? 0 : trail / length, vertical ? trail / length : 0);
-            } else if (group.effect) {
-                actor.remove_effect(group.effect);
-                group.effect = null;
+        if (trail) {
+            if (!effect) {
+                effect = new WorkspaceMotionBlur();
+                viewport.add_effect_with_name('workspace-bar-motion-blur', effect);
             }
+            effect.setTrail(vertical ? 0 : trail / width, vertical ? trail / height : 0);
+        } else if (effect) {
+            viewport.remove_effect(effect);
+            effect = null;
         }
     }, monitor);
 
@@ -269,16 +268,15 @@ function trackMonitorMotion(monitor, bar, tracks) {
             tracks.delete(monitor);
         }, bar);
 
-    // On a normal finish GNOME destroys the monitor and its effects
-    // together. On extension disable the monitor can outlive this bar.
+    // GNOME destroys the whole monitor group at the end of a switch. If
+    // disabled mid-gesture, put the container back below the sticky windows.
     tracks.set(monitor, () => {
         monitor.disconnectObject(bar);
         timeline.disconnectObject(monitor);
         timeline.stop();
-        for (const {actor, effect} of groups) {
-            if (effect)
-                actor.remove_effect(effect);
-        }
+        viewport.remove_child(container);
+        monitor.insert_child_below(container, viewport);
+        viewport.destroy();
     });
 }
 
