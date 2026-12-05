@@ -304,18 +304,15 @@ const wm = {
         _switchWorkspaceBegin: origSwitchBegin,
         _finishWorkspaceSwitch: origFinishSwitch,
         _prepareWorkspaceSwitch() {
-            const clone = new Actor();
-            const windowActor = {width: 1920, height: 1080};
-            const fromWs = manager.get_workspace_by_index(0);
-            const toWs = manager.get_workspace_by_index(1);
             const monitorGroup = Object.assign(new Actor(), {
                 index: 0,
                 progress: 0,
-                _workspaceGroups: [
-                    {workspace: fromWs, _windowRecords: [{clone, windowActor}]},
-                    {workspace: toWs, _windowRecords: []},
-                ],
-                getWorkspaceProgress: ws => (ws === toWs ? 1 : 0),
+                _container: {x: 0},
+                _workspaceGroups: [0, 2020].map(x => ({
+                    x, width: 1920, effect: null,
+                    add_effect_with_name(_name, effect) { this.effect = effect; },
+                    remove_effect(effect) { assert.equal(this.effect, effect); this.effect = null; },
+                })),
                 ease_property(prop, target, params) {
                     this[prop] = 0.5;
                     this.emit(`notify::${prop}`);
@@ -341,9 +338,18 @@ const layoutManager = {primaryIndex: 0};
 const shellExtension = {enabled: true};
 
 class Timeline extends Emitter {
+    constructor({actor}) { super(); actor.timeline = this; }
     is_playing() { return this.playing; }
     start() { this.playing = true; }
     stop() { this.playing = false; }
+}
+
+class GLSLEffect {
+    constructor() { this._init(); }
+    _init() { this.uploads = []; this.repaints = 0; }
+    get_uniform_location() { return 0; }
+    set_uniform_float(_location, _size, values) { this.uploads.push(values); }
+    queue_repaint() { this.repaints++; }
 }
 
 globalThis.__stubs = {
@@ -367,7 +373,7 @@ globalThis.__stubs = {
     GObject: {registerClass: (klass, maybeKlass) => maybeKlass ?? klass, signals: Symbol('signals'), BindingFlags: {DEFAULT: 0}},
     Graphene: {Point: class { constructor(params = {}) { Object.assign(this, params); } }},
     Meta: {MotionDirection: {UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3, UP_LEFT: 4, UP_RIGHT: 5, DOWN_LEFT: 6, DOWN_RIGHT: 7}},
-    Shell: {Stack: Actor, GLSLEffect: class {}},
+    Shell: {Stack: Actor, GLSLEffect},
     St: {
         Settings: {get: () => ({enable_animations: true, slow_down_factor: 1})},
         Bin: Actor, BoxLayout: Actor, Button, Entry, Label, ScrollView: Actor, Widget: Actor,
@@ -579,6 +585,47 @@ test('interleaved switch progress, cancellations and direct jumps only select th
     }
     controller._finishWorkspaceSwitch(controller._switchData);
     assertSelection();
+});
+
+test('a 240 Hz display holds a 60 Hz swipe between samples, reverses and goes idle', t => {
+    const controller = wm._workspaceAnimation;
+    controller._switchWorkspaceBegin({}, 0);
+    const monitor = controller._switchData.monitors[0];
+    const [group] = monitor._workspaceGroups;
+    let time = 0;
+    t.mock.method(globalThis.__stubs.GLib, 'get_monotonic_time', () => time);
+    const paint = (frame, x) => {
+        time = frame * 4167; // one 240 Hz frame in microseconds, rounded
+        if (x !== undefined) {
+            monitor._container.x = x;
+            monitor.emit('notify::progress');
+        }
+        if (monitor.timeline.is_playing())
+            monitor.timeline.emit('new-frame');
+    };
+    try {
+        paint(0, 0);
+        for (let frame = 1; frame < 4; frame++)
+            paint(frame);
+        paint(4, -16);
+        const effect = group.effect;
+        const expectedOffset = (8 * -16 / 16.668) / group.width / 11;
+        assert.deepEqual(effect.uploads, [[expectedOffset, 0]]);
+        for (let frame = 5; frame < 12; frame++) {
+            paint(frame, frame === 8 ? -32 : undefined);
+            assert.equal(group.effect, effect);
+        }
+        assert.equal(effect.uploads.length, 1);
+        assert.equal(effect.repaints, 1);
+        paint(12, -16);
+        assert.deepEqual(effect.uploads[1], [-expectedOffset, 0]);
+        for (let frame = 13; frame <= 24; frame++)
+            paint(frame);
+        assert.equal(group.effect, null);
+        assert.equal(monitor.timeline.is_playing(), false);
+    } finally {
+        controller._finishWorkspaceSwitch(controller._switchData);
+    }
 });
 
 test('disable restores Activities and leaves no handler or actor behind', () => {

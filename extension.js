@@ -35,6 +35,8 @@ const EMPTY_OPACITY = 166;
 const WORKSPACE_ANIMATION_DURATION = 360;
 const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.28, y: 0.08});
 const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.20, y: 1.0});
+// A display can paint several frames between touchpad position updates.
+const SWIPE_IDLE_MS = 40;
 
 class WorkspaceButton extends St.Button {
     static {
@@ -193,6 +195,10 @@ class WorkspaceMotionBlur extends Shell.GLSLEffect {
     }
 
     setTrail(x, y) {
+        if (x === this._lastX && y === this._lastY)
+            return;
+        this._lastX = x;
+        this._lastY = y;
         // Twelve taps across one exposure. The strongest sample is the
         // current position, with the remaining weight trailing behind it.
         this.set_uniform_float(this._offset, 2, [x / 11, y / 11]);
@@ -205,40 +211,50 @@ function trackMonitorMotion(monitor, bar, tracks) {
     const axis = vertical ? 'y' : 'x';
     const size = vertical ? 'height' : 'width';
     const settings = St.Settings.get();
-    const effects = new Map();
+    const container = monitor._container;
+    // GNOME sizes and places these actors when it builds the monitor group.
+    const groups = monitor._workspaceGroups.map(actor => ({
+        actor, start: actor[axis], length: actor[size], effect: null,
+    }));
     const timeline = new Clutter.Timeline({actor: monitor, duration: 1000, repeat_count: -1});
     let lastPosition = null;
-    let lastTime = 0;
+    let lastMove = 0;
+    let trail = 0;
 
-    // Sample actual travel once per frame. This includes RTL and a swipe
-    // reversing direction. Stop the clock when a finger rests mid-gesture.
+    // Use the elapsed time between position changes. Repeated frames on a
+    // fast display have no new input to contribute to the velocity estimate.
     timeline.connectObject('new-frame', () => {
-        const position = monitor._container[axis];
+        const position = container[axis];
         const now = GLib.get_monotonic_time();
-        const delta = lastPosition === null ? 0 : position - lastPosition;
-        const trail = settings.enable_animations
-            ? motionBlurDistance(delta, (now - lastTime) / 1000) : 0;
-        if (lastPosition === position)
+        const elapsedMs = (now - lastMove) / 1000;
+        if (position === lastPosition) {
+            if (trail && settings.enable_animations && elapsedMs < SWIPE_IDLE_MS)
+                return;
             timeline.stop();
-        lastPosition = position;
-        lastTime = now;
+            if (!trail)
+                return;
+            trail = 0;
+        } else {
+            trail = lastPosition !== null && settings.enable_animations
+                ? motionBlurDistance(position - lastPosition, elapsedMs) : 0;
+            lastPosition = position;
+            lastMove = now;
+        }
 
         // Each texture is at most one workspace. The panel and sticky
         // windows live outside these moving groups and stay sharp.
-        for (const workspace of monitor._workspaceGroups) {
-            let effect = effects.get(workspace);
-            const length = workspace[size];
-            const offset = position + workspace[axis];
+        for (const group of groups) {
+            const {actor, start, length} = group;
+            const offset = position + start;
             if (trail && offset < length && offset > -length) {
-                if (!effect) {
-                    effect = new WorkspaceMotionBlur();
-                    workspace.add_effect_with_name('workspace-bar-motion-blur', effect);
-                    effects.set(workspace, effect);
+                if (!group.effect) {
+                    group.effect = new WorkspaceMotionBlur();
+                    actor.add_effect_with_name('workspace-bar-motion-blur', group.effect);
                 }
-                effect.setTrail(vertical ? 0 : trail / length, vertical ? trail / length : 0);
-            } else if (effect) {
-                workspace.remove_effect(effect);
-                effects.delete(workspace);
+                group.effect.setTrail(vertical ? 0 : trail / length, vertical ? trail / length : 0);
+            } else if (group.effect) {
+                actor.remove_effect(group.effect);
+                group.effect = null;
             }
         }
     }, monitor);
@@ -259,8 +275,10 @@ function trackMonitorMotion(monitor, bar, tracks) {
         monitor.disconnectObject(bar);
         timeline.disconnectObject(monitor);
         timeline.stop();
-        for (const [workspace, effect] of effects)
-            workspace.remove_effect(effect);
+        for (const {actor, effect} of groups) {
+            if (effect)
+                actor.remove_effect(effect);
+        }
     });
 }
 

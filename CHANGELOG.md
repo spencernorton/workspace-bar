@@ -6,6 +6,7 @@ All notable changes to Workspace Bar are documented here.
 
 - Moving windows and wallpaper pick up a short directional blur as the desktop accelerates and sharpen as it settles. Pausing or reversing a swipe follows the movement of the desktop.
 - The top bar highlights the selected workspace immediately, including when skipping several workspaces or changing direction mid-switch.
+- On high-refresh displays the blur stays steady between touchpad updates. Constant-speed travel reuses the current shader settings on each monitor.
 
 ## 1.0.5 — 2026-11-27
 
