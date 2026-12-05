@@ -336,27 +336,20 @@ const wm = {
         },
     },
 };
+const origPrepareSwitch = wm._workspaceAnimation._prepareWorkspaceSwitch;
 const layoutManager = {primaryIndex: 0};
 const shellExtension = {enabled: true};
 
-class Timeline {
-    constructor(params = {}) { Object.assign(this, params); this.handlers = []; }
-    connect(signal, fn) { this.handlers.push({signal, fn}); }
-    get_progress() { return this._progress ?? 1; }
-    start() {
-        for (const p of [0.5, 1.0]) {
-            this._progress = p;
-            for (const h of this.handlers.filter(item => item.signal === 'new-frame'))
-                h.fn(this);
-        }
-        for (const h of this.handlers.filter(item => item.signal === 'completed'))
-            h.fn(this);
-    }
-    stop() { this.handlers = []; }
+class Timeline extends Emitter {
+    is_playing() { return this.playing; }
+    start() { this.playing = true; }
+    stop() { this.playing = false; }
 }
 
 globalThis.__stubs = {
     Atk: {Role: {PUSH_BUTTON: 'push button', TOOL_BAR: 'tool bar'}},
+    Cogl: {SnippetHook: {FRAGMENT: 0}},
+    GLib: {get_monotonic_time: () => performance.now() * 1000},
     Clutter: {
         ActorAlign: {FILL: 0, START: 1, END: 2, CENTER: 3},
         AnimationMode: {EASE_OUT_QUAD: 1, EASE_OUT_CUBIC: 2, CUBIC_BEZIER: 3},
@@ -374,8 +367,9 @@ globalThis.__stubs = {
     GObject: {registerClass: (klass, maybeKlass) => maybeKlass ?? klass, signals: Symbol('signals'), BindingFlags: {DEFAULT: 0}},
     Graphene: {Point: class { constructor(params = {}) { Object.assign(this, params); } }},
     Meta: {MotionDirection: {UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3, UP_LEFT: 4, UP_RIGHT: 5, DOWN_LEFT: 6, DOWN_RIGHT: 7}},
-    Shell: {Stack: Actor},
+    Shell: {Stack: Actor, GLSLEffect: class {}},
     St: {
+        Settings: {get: () => ({enable_animations: true, slow_down_factor: 1})},
         Bin: Actor, BoxLayout: Actor, Button, Entry, Label, ScrollView: Actor, Widget: Actor,
         ButtonMask: {ONE: 1}, DirectionType: {TAB_FORWARD: 0}, Side: {TOP: 0},
         ThemeContext: {get_for_stage: () => themeContext},
@@ -416,19 +410,11 @@ const bar = () => panel.statusArea[uuid];
 const buttons = () => bar().get_children()[0].get_children();
 const menuItems = () => [...bar().menu.box.children[0].children[0]];
 const PURPLE_PILL = 'background-color: rgb(21,18,39);';
-// Each button holds the pill stack (pill background, then the label bin containing
-// the inactive base label and the active-colour overlay label).
-const pills = () => buttons().map(b => b.child.children[0]);
-const labelBins = () => buttons().map(b => b.child.children[1]);
-const labels = () => labelBins().map(p => p.child.children[0]);
-const activeLabels = () => labelBins().map(p => p.child.children[1]);
-const names = () => labels().map(l => l.text);
-const colours = () => buttons().map((_b, i) => {
-    const active = activeLabels()[i];
-    if (active.visible && active.opacity > 0)
-        return active.style?.match(/(?:^|\s)color: (rgb\([^)]*\))/)?.[1] ?? active.colour;
-    return labels()[i].colour;
-});
+const pills = () => buttons().map(b => b.child);
+const labels = () => pills().map(pill => pill.child);
+const names = () => labels().map(label => label.text);
+const colours = () => labels().map(label =>
+    label.style?.match(/color: (rgb\([^)]*\))/)?.[1] ?? label.colour);
 
 wmSettings.set_strv('workspace-names', ['Home', 'Code', 'Media']);
 
@@ -447,11 +433,7 @@ test('enable puts one button per workspace first in the top bar', () => {
     ]);
     assert.deepEqual(pills().map(p => p.style), [PURPLE_PILL, null, null, null]);
     assert.deepEqual(buttons().map(b => b.style), [null, null, null, null]);
-    // Only skip-taskbar windows count as empty; the active one shows the
-    // full-opacity active overlay label while inactive labels dim when empty.
-    assert.deepEqual(activeLabels().map(l => [l.visible, l.opacity]),
-        [[true, 255], [false, 0], [false, 0], [false, 0]]);
-    assert.deepEqual(labels().map(l => l.opacity), [0, 255, 166, 166]);
+    assert.deepEqual(labels().map(l => l.opacity), [255, 255, 166, 166]);
     assert.deepEqual(pills().map(p => p.opacity), [255, 255, 255, 255]);
     assert.deepEqual(buttons().map(b => b.opacity), [255, 255, 255, 255]);
     // The menu stays empty until opened the first time (lazy population).
@@ -475,19 +457,11 @@ test('the Activities button is hidden, not its container', () => {
 });
 
 test('a click switches workspace and the pill follows', () => {
-    buttons().forEach((b, i) => {
-        b.x = i * 70;
-        b.child.x = 0;
-        b.child.width = 56;
-    });
     buttons()[2].emit('clicked');
     assert.equal(manager.active, 2);
     assert.equal(manager.workspaces[2].activatedAt, 1234);
     assert.deepEqual(pills().map(p => p.style), [null, null, PURPLE_PILL, null]);
-    assert.deepEqual(activeLabels().map(l => [l.visible, l.opacity]),
-        [[false, 0], [false, 0], [true, 255], [false, 0]]);
-    assert.deepEqual(labels().map(l => l.opacity), [255, 255, 0, 166]);
-    assert.equal(pills()[2].translation_x, 0);
+    assert.deepEqual(labels().map(l => l.opacity), [255, 255, 255, 166]);
 });
 
 test('a secondary click or the menu key opens the menu; a primary click on the gaps does not', () => {
@@ -577,8 +551,7 @@ test('with dynamic workspaces the trailing empty workspace gets no button', () =
 
 test('workspace switch animation hooks animateSwitch and restores on disable', () => {
     assert.notEqual(wm._workspaceAnimation.animateSwitch, origAnimateSwitch);
-    assert.notEqual(wm._workspaceAnimation._switchWorkspaceBegin, origSwitchBegin);
-    assert.notEqual(wm._workspaceAnimation._finishWorkspaceSwitch, origFinishSwitch);
+    assert.notEqual(wm._workspaceAnimation._prepareWorkspaceSwitch, origPrepareSwitch);
     let completed = false;
     wm._workspaceAnimation.animateSwitch(0, 1, 3, () => { completed = true; });
     assert.equal(completed, true);
@@ -586,71 +559,26 @@ test('workspace switch animation hooks animateSwitch and restores on disable', (
     assert.equal(wm._workspaceAnimation._swipeTracker.enabled, true);
 });
 
-test('the pill follows switch progress, fades the labels, and retargets without a jump', () => {
-    manager.workspaces[0].activate(1);
-    buttons().forEach((b, i) => {
-        b.x = i * 70;
-        b.child.x = 0;
-        b.child.width = 56;
-    });
-    // An unallocated button somewhere else in the bar (the hidden trailing
-    // workspace with dynamic workspaces) must not stop the glide.
-    buttons()[3].child.width = 0;
-
-    // Half-way from workspace 1 to 2 the pill sits between the buttons,
-    // carried by the nearer one, and both labels crossfade via GPU opacity.
-    bar().setPillFraction(0.5);
-    assert.deepEqual(pills().map(p => p.style),
-        [null, 'background-color: rgb(9,23,23);', null, null]);
-    assert.equal(pills()[1].translation_x, -35);
-    assert.deepEqual(pills()[1].scale, [1, 1]);
-    assert.deepEqual(activeLabels().slice(0, 2).map(l => [l.visible, l.opacity]),
-        [[true, 128], [true, 128]]);
-    assert.deepEqual(labels().slice(0, 2).map(l => l.opacity), [128, 83]);
-
-    // Retargeted on to workspace 3 mid-flight, it continues from the new
-    // fraction: the carrier changes hands with no leftover pill behind.
-    bar().setPillFraction(2);
-    assert.deepEqual(pills().map(p => p.style),
-        [null, null, 'background-color: rgb(9,23,23);', null]);
-    assert.equal(pills()[1].translation_x, 0);
-    assert.equal(pills()[2].translation_x, 0);
-    assert.equal(colours()[2], 'rgb(131,180,179)');
-    assert.equal(colours()[1], 'top bar');
-
-    // A sync from restacking during the flight must not repaint the
-    // settled highlight underneath it.
-    wm._workspaceAnimation._switchData = {monitors: []};
-    display.emit('restacked');
-    assert.equal(pills()[2].style, 'background-color: rgb(9,23,23);');
-
-    // Settling hands everything back to a plain sync on the new workspace.
-    manager.active = 2;
-    wm._workspaceAnimation._switchData = null;
-    bar().endPillFlight();
-    assert.deepEqual(pills().map(p => p.style),
-        [null, null, 'background-color: rgb(9,23,23);', null]);
-    assert.ok(pills().every(p => (p.translation_x ?? 0) === 0));
-});
-
-test('a touchpad gesture carries the pill, and a cancelled one settles it back', () => {
-    manager.workspaces[0].activate(1);
-    wm._workspaceAnimation._switchWorkspaceBegin({}, 0);
-    const monitorGroup = wm._workspaceAnimation._switchData.monitors[0];
-
-    monitorGroup.progress = 0.5;
-    monitorGroup.emit('notify::progress');
-    assert.equal(pills()[1].style, 'background-color: rgb(9,23,23);');
-    assert.equal(pills()[1].translation_x, -35);
-
-    // The fingers go back and the switch finishes where it started.
-    monitorGroup.progress = 0;
-    monitorGroup.emit('notify::progress');
-    wm._workspaceAnimation._finishWorkspaceSwitch(wm._workspaceAnimation._switchData);
-    assert.equal(wm._workspaceAnimation._switchData, null);
-    assert.deepEqual(pills().map(p => p.style),
-        ['background-color: rgb(9,23,23);', null, null, null]);
-    assert.ok(pills().every(p => (p.translation_x ?? 0) === 0));
+test('interleaved switch progress, cancellations and direct jumps only select the active name', () => {
+    const controller = wm._workspaceAnimation;
+    controller._switchWorkspaceBegin({}, 0);
+    const monitor = controller._switchData.monitors[0];
+    const assertSelection = () => {
+        assert.deepEqual(pills().map(pill => Boolean(pill.style)),
+            buttons().map((_, i) => i === manager.active));
+        assert.deepEqual(labels().map(label => Boolean(label.style)),
+            buttons().map((_, i) => i === manager.active));
+    };
+    for (const index of [0, 3, 1, 3, 2, 0]) {
+        buttons()[index].emit('clicked');
+        for (const progress of [0.8, 0.5, 0.1]) {
+            monitor.progress = progress;
+            monitor.emit('notify::progress');
+            assertSelection();
+        }
+    }
+    controller._finishWorkspaceSwitch(controller._switchData);
+    assertSelection();
 });
 
 test('disable restores Activities and leaves no handler or actor behind', () => {
@@ -659,6 +587,7 @@ test('disable restores Activities and leaves no handler or actor behind', () => 
 
     assert.equal(bar(), undefined);
     assert.equal(wm._workspaceAnimation.animateSwitch, origAnimateSwitch);
+    assert.equal(wm._workspaceAnimation._prepareWorkspaceSwitch, origPrepareSwitch);
     assert.equal(wm._workspaceAnimation._switchWorkspaceBegin, origSwitchBegin);
     assert.equal(wm._workspaceAnimation._finishWorkspaceSwitch, origFinishSwitch);
     assert.equal(panel.statusArea.activities.visible, true);

@@ -25,13 +25,8 @@
   border-radius: 5px;
 }
 
-.workspace-bar-pill-bg {
-  border-radius: 5px;
-}
-
-.workspace-bar-button:hover .workspace-bar-pill-bg {
+.workspace-bar-button:hover .workspace-bar-pill {
   background-color: rgba(128, 128, 128, 0.25);
-  transition-duration: 150ms;
 }
 
 .workspace-bar-button:focus .workspace-bar-pill {

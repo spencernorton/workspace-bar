@@ -23,7 +23,7 @@ imports.gi.versions.Graphene = "1.0";
 imports.gi.versions.Meta = "18";
 imports.gi.versions.Shell = "18";
 imports.gi.versions.St = "18";
-const {Atk, Clutter, GObject, Graphene, Meta, Shell, St} = imports.gi;
+const {Atk, Clutter, Cogl, GObject, Graphene, Meta, Shell, St} = imports.gi;
 const need = (ok, what) => {
     if (!ok)
         throw new Error(`GNOME Shell 50 API is missing: ${what}`);
@@ -49,6 +49,7 @@ need(typeof Meta.Window.prototype.is_on_all_workspaces === "function", "Meta.Win
 need(typeof Shell.Stack === "function" && typeof St.Entry === "function" &&
     typeof St.ScrollView === "function", "Shell.Stack, St.Entry and St.ScrollView");
 need(typeof Graphene.Point === "function", "Graphene.Point");
+need(typeof Shell.GLSLEffect === "function" && Cogl.SnippetHook.FRAGMENT !== undefined, "Shell.GLSLEffect fragment hook");
 need(typeof Clutter.BinLayout === "function" && typeof Clutter.Timeline === "function", "Clutter.BinLayout and Clutter.Timeline");
 need(Clutter.AnimationMode.CUBIC_BEZIER !== undefined && Clutter.AnimationMode.EASE_OUT_CUBIC !== undefined, "Clutter.AnimationMode");
 need(Meta.MotionDirection.LEFT !== undefined && Meta.MotionDirection.RIGHT !== undefined, "Meta.MotionDirection");
@@ -76,8 +77,8 @@ need ui/popupMenu.js 'export class PopupMenuSection '
 need ui/popupMenu.js 'export const Ornament '
 need ui/windowManager.js 'handleWorkspaceScroll(event) {'
 need ui/workspaceAnimation.js 'animateSwitch(from, to, direction, onComplete) {'
-need ui/workspaceAnimation.js '_switchWorkspaceBegin(tracker, monitor) {'
-need ui/workspaceAnimation.js '_finishWorkspaceSwitch(switchData) {'
+need ui/workspaceAnimation.js '_prepareWorkspaceSwitch(workspaceIndices) {'
+need ui/workspaceAnimation.js 'this._workspaceGroups.push(group)'
 need misc/animationUtils.js 'export function ensureActorVisibleInScrollView('
 echo "GNOME Shell 50 modules export what the extension imports"
 
