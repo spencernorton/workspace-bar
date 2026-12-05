@@ -37,6 +37,8 @@ const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.28, y: 0.08});
 const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.20, y: 1.0});
 // A display can paint several frames between touchpad position updates.
 const SWIPE_IDLE_MS = 40;
+// Sample GPU completion at most once every 8 ms across all moving monitors.
+const GPU_SAMPLE_US = 8000;
 
 class WorkspaceButton extends St.Button {
     static {
@@ -186,9 +188,15 @@ class WorkspaceMotionBlur extends Shell.GLSLEffect {
         this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, 'uniform vec2 sampleOffset;', `
             vec2 uv = cogl_tex_coord_in[0].st;
             vec4 colour = vec4(0.0);
-            for (int i = 0; i < 12; i++) {
-                vec2 tap = clamp(uv + float(i) * sampleOffset, 0.0, 1.0);
-                colour += (12.0 - float(i)) * texture2D(cogl_sampler0, tap);
+            // Approximate each pair of exposure samples with one texture
+            // lookup at its weighted centre, retaining the pair's weight.
+            for (int pair = 0; pair < 6; pair++) {
+                float first = 2.0 * float(pair);
+                float firstWeight = 12.0 - first;
+                float pairWeight = 2.0 * firstWeight - 1.0;
+                float centre = first + (firstWeight - 1.0) / pairWeight;
+                vec2 tap = clamp(uv + centre * sampleOffset, 0.0, 1.0);
+                colour += pairWeight * texture2D(cogl_sampler0, tap);
             }
             cogl_color_out = cogl_color_in * colour / 78.0;
         `, true);
@@ -199,24 +207,71 @@ class WorkspaceMotionBlur extends Shell.GLSLEffect {
             return;
         this._lastX = x;
         this._lastY = y;
-        // Twelve taps across one exposure. The strongest sample is the
-        // current position, with the remaining weight trailing behind it.
+        // The twelve sample positions span eleven intervals along the trail.
         this.set_uniform_float(this._offset, 2, [x / 11, y / 11]);
         this.queue_repaint();
     }
 });
 
-function trackMonitorMotion(monitor, bar, tracks) {
+function createBlurBudget() {
+    const context = global.stage.context.get_backend().get_cogl_context();
+    const fence = new GLib.PollFD({fd: -1, events: GLib.IOCondition.IN});
+    let nextCheck = 0;
+    let ready = false;
+
+    function closeFence() {
+        if (fence.fd >= 0) {
+            GLib.close(fence.fd);
+            fence.fd = -1;
+        }
+    }
+
+    function allowsBlur(now) {
+        if (now < nextCheck)
+            return ready;
+
+        // A frame can be submitted on time while the GPU is still several
+        // frames behind. Poll the previous submission without waiting. Once
+        // it misses this budget, let Shell finish the switch at native cost.
+        if (fence.fd >= 0) {
+            ready = GLib.poll(fence, 1, 0) > 0 && (fence.revents & GLib.IOCondition.IN) !== 0;
+            closeFence();
+            if (!ready) {
+                nextCheck = Infinity;
+                return false;
+            }
+        }
+
+        fence.fd = context.get_latest_sync_fd();
+        if (fence.fd < 0) {
+            // Renderers without sync FDs use the regular frame-clock blur.
+            ready = true;
+            nextCheck = Infinity;
+        } else {
+            nextCheck = now + GPU_SAMPLE_US;
+        }
+        return ready;
+    }
+
+    return {allowsBlur, closeFence};
+}
+
+function trackMonitorMotion(monitor, bar, tracks, budget) {
     const vertical = global.workspace_manager.layout_rows === -1;
     const axis = vertical ? 'y' : 'x';
-    const size = vertical ? 'height' : 'width';
     const settings = St.Settings.get();
     const container = monitor._container;
-    // GNOME sizes and places these actors when it builds the monitor group.
-    const groups = monitor._workspaceGroups.map(actor => ({
-        actor, start: actor[axis], length: actor[size], effect: null,
-    }));
+    const {width, height} = Main.layoutManager.monitors[monitor.index];
+    // Capture just the visible slide in one full-resolution texture. A live
+    // window can invalidate its workspace on every video frame. Redirecting
+    // each workspace separately also paints the parts already off screen.
+    const viewport = new Clutter.Actor({width, height, clip_to_allocation: true});
+    monitor.insert_child_below(viewport, container);
+    monitor.remove_child(container);
+    viewport.add_child(container);
+
     const timeline = new Clutter.Timeline({actor: monitor, duration: 1000, repeat_count: -1});
+    let effect = null;
     let lastPosition = null;
     let lastMove = 0;
     let trail = 0;
@@ -226,9 +281,10 @@ function trackMonitorMotion(monitor, bar, tracks) {
     timeline.connectObject('new-frame', () => {
         const position = container[axis];
         const now = GLib.get_monotonic_time();
+        const allowBlur = budget.allowsBlur(now);
         const elapsedMs = (now - lastMove) / 1000;
         if (position === lastPosition) {
-            if (trail && settings.enable_animations && elapsedMs < SWIPE_IDLE_MS)
+            if (allowBlur && trail && settings.enable_animations && elapsedMs < SWIPE_IDLE_MS)
                 return;
             timeline.stop();
             if (!trail)
@@ -241,21 +297,15 @@ function trackMonitorMotion(monitor, bar, tracks) {
             lastMove = now;
         }
 
-        // Each texture is at most one workspace. The panel and sticky
-        // windows live outside these moving groups and stay sharp.
-        for (const group of groups) {
-            const {actor, start, length} = group;
-            const offset = position + start;
-            if (trail && offset < length && offset > -length) {
-                if (!group.effect) {
-                    group.effect = new WorkspaceMotionBlur();
-                    actor.add_effect_with_name('workspace-bar-motion-blur', group.effect);
-                }
-                group.effect.setTrail(vertical ? 0 : trail / length, vertical ? trail / length : 0);
-            } else if (group.effect) {
-                actor.remove_effect(group.effect);
-                group.effect = null;
+        if (allowBlur && trail) {
+            if (!effect) {
+                effect = new WorkspaceMotionBlur();
+                viewport.add_effect_with_name('workspace-bar-motion-blur', effect);
             }
+            effect.setTrail(vertical ? 0 : trail / width, vertical ? trail / height : 0);
+        } else if (effect) {
+            viewport.remove_effect(effect);
+            effect = null;
         }
     }, monitor);
 
@@ -269,16 +319,15 @@ function trackMonitorMotion(monitor, bar, tracks) {
             tracks.delete(monitor);
         }, bar);
 
-    // On a normal finish GNOME destroys the monitor and its effects
-    // together. On extension disable the monitor can outlive this bar.
+    // GNOME destroys the whole monitor group at the end of a switch. If
+    // disabled mid-gesture, put the container back below the sticky windows.
     tracks.set(monitor, () => {
         monitor.disconnectObject(bar);
         timeline.disconnectObject(monitor);
         timeline.stop();
-        for (const {actor, effect} of groups) {
-            if (effect)
-                actor.remove_effect(effect);
-        }
+        viewport.remove_child(container);
+        monitor.insert_child_below(container, viewport);
+        viewport.destroy();
     });
 }
 
@@ -291,6 +340,7 @@ function installWorkspaceAnimationHook(bar) {
     const prepare = controller._prepareWorkspaceSwitch;
     const animate = controller.animateSwitch;
     const tracks = new Map();
+    let budget = null;
     // Keyboard, click, wheel and the already-bound swipe tracker all call
     // this method once the Shell knows which monitors will actually move.
     controller._prepareWorkspaceSwitch = function (...args) {
@@ -306,9 +356,11 @@ function installWorkspaceAnimationHook(bar) {
         if (primary >= 0 && primary < monitors.length - 1)
             monitors.push(monitors.splice(primary, 1)[0]);
 
-        if (St.Settings.get().enable_animations) {
+        if (monitors.length && St.Settings.get().enable_animations) {
+            budget = createBlurBudget();
+            monitors[0].connectObject('destroy', budget.closeFence, bar);
             for (const monitor of monitors)
-                trackMonitorMotion(monitor, bar, tracks);
+                trackMonitorMotion(monitor, bar, tracks, budget);
         }
         return result;
     };
@@ -330,6 +382,7 @@ function installWorkspaceAnimationHook(bar) {
     return () => {
         controller.animateSwitch = animate;
         controller._prepareWorkspaceSwitch = prepare;
+        budget?.closeFence();
         for (const stop of tracks.values())
             stop();
         tracks.clear();

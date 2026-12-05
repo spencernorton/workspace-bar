@@ -61,7 +61,16 @@ class Actor extends Emitter {
     set(params) { Object.assign(this, params); }
     add_style_class_name() {}
     add_child(child) { this.children.push(child); child.parent = this; }
+    insert_child_below(child, sibling) {
+        assert.equal(child.parent, null);
+        const index = this.children.indexOf(sibling);
+        assert.notEqual(index, -1);
+        this.children.splice(index, 0, child);
+        child.parent = this;
+    }
     remove_child(child) { this.children = this.children.filter(c => c !== child); child.parent = null; }
+    add_effect_with_name(_name, effect) { this.effect = effect; }
+    remove_effect(effect) { assert.equal(this.effect, effect); this.effect = null; }
     get_children() { return [...this.children]; }
     get_n_children() { return this.children.length; }
     [Symbol.iterator]() { return this.get_children()[Symbol.iterator](); }
@@ -253,6 +262,8 @@ class Stage extends Actor {
     grabFocus(actor) { this.key_focus = actor; this.emit('notify::key-focus'); }
 }
 const stage = new Stage({key_focus: null});
+const gpuContext = {get_latest_sync_fd: () => -1};
+stage.context = {get_backend: () => ({get_cogl_context: () => gpuContext})};
 
 const themeContext = Object.assign(new Emitter(), {
     accent: {red: 119, green: 100, blue: 216, alpha: 255},
@@ -307,12 +318,7 @@ const wm = {
             const monitorGroup = Object.assign(new Actor(), {
                 index: 0,
                 progress: 0,
-                _container: {x: 0},
-                _workspaceGroups: [0, 2020].map(x => ({
-                    x, width: 1920, effect: null,
-                    add_effect_with_name(_name, effect) { this.effect = effect; },
-                    remove_effect(effect) { assert.equal(this.effect, effect); this.effect = null; },
-                })),
+                _container: new Actor({x: 0}),
                 ease_property(prop, target, params) {
                     this[prop] = 0.5;
                     this.emit(`notify::${prop}`);
@@ -329,12 +335,14 @@ const wm = {
                     };
                 },
             });
+            monitorGroup.add_child(monitorGroup._container);
+            monitorGroup.add_child(new Actor()); // Shell's sticky windows sit above the slide.
             this._switchData = {monitors: [monitorGroup], inProgress: false};
         },
     },
 };
 const origPrepareSwitch = wm._workspaceAnimation._prepareWorkspaceSwitch;
-const layoutManager = {primaryIndex: 0};
+const layoutManager = {primaryIndex: 0, monitors: [{width: 1920, height: 1080}]};
 const shellExtension = {enabled: true};
 
 class Timeline extends Emitter {
@@ -355,8 +363,15 @@ class GLSLEffect {
 globalThis.__stubs = {
     Atk: {Role: {PUSH_BUTTON: 'push button', TOOL_BAR: 'tool bar'}},
     Cogl: {SnippetHook: {FRAGMENT: 0}},
-    GLib: {get_monotonic_time: () => performance.now() * 1000},
+    GLib: {
+        get_monotonic_time: () => performance.now() * 1000,
+        PollFD: class { constructor(params) { Object.assign(this, params); } },
+        IOCondition: {IN: 1},
+        poll: () => 1,
+        close() {},
+    },
     Clutter: {
+        Actor,
         ActorAlign: {FILL: 0, START: 1, END: 2, CENTER: 3},
         AnimationMode: {EASE_OUT_QUAD: 1, EASE_OUT_CUBIC: 2, CUBIC_BEZIER: 3},
         BinLayout: class {},
@@ -591,7 +606,10 @@ test('a 240 Hz display holds a 60 Hz swipe between samples, reverses and goes id
     const controller = wm._workspaceAnimation;
     controller._switchWorkspaceBegin({}, 0);
     const monitor = controller._switchData.monitors[0];
-    const [group] = monitor._workspaceGroups;
+    const viewport = monitor._container.parent;
+    assert.equal(viewport, monitor.get_children()[0]);
+    assert.equal(viewport.clip_to_allocation, true);
+    assert.deepEqual([viewport.width, viewport.height], [1920, 1080]);
     let time = 0;
     t.mock.method(globalThis.__stubs.GLib, 'get_monotonic_time', () => time);
     const paint = (frame, x) => {
@@ -608,12 +626,12 @@ test('a 240 Hz display holds a 60 Hz swipe between samples, reverses and goes id
         for (let frame = 1; frame < 4; frame++)
             paint(frame);
         paint(4, -16);
-        const effect = group.effect;
-        const expectedOffset = (8 * -16 / 16.668) / group.width / 11;
+        const effect = viewport.effect;
+        const expectedOffset = (8 * -16 / 16.668) / viewport.width / 11;
         assert.deepEqual(effect.uploads, [[expectedOffset, 0]]);
         for (let frame = 5; frame < 12; frame++) {
             paint(frame, frame === 8 ? -32 : undefined);
-            assert.equal(group.effect, effect);
+            assert.equal(viewport.effect, effect);
         }
         assert.equal(effect.uploads.length, 1);
         assert.equal(effect.repaints, 1);
@@ -621,11 +639,53 @@ test('a 240 Hz display holds a 60 Hz swipe between samples, reverses and goes id
         assert.deepEqual(effect.uploads[1], [-expectedOffset, 0]);
         for (let frame = 13; frame <= 24; frame++)
             paint(frame);
-        assert.equal(group.effect, null);
+        assert.equal(viewport.effect, null);
         assert.equal(monitor.timeline.is_playing(), false);
     } finally {
         controller._finishWorkspaceSwitch(controller._switchData);
     }
+});
+
+test('a late GPU submission sheds blur for one switch and closes each fence', t => {
+    const {GLib} = globalThis.__stubs;
+    const controller = wm._workspaceAnimation;
+    let time = 0;
+    let nextFd = 10;
+    let ready = true;
+    const closed = [];
+    t.mock.method(GLib, 'get_monotonic_time', () => time);
+    t.mock.method(gpuContext, 'get_latest_sync_fd', () => nextFd++);
+    t.mock.method(GLib, 'close', fd => closed.push(fd));
+    t.mock.method(GLib, 'poll', (fence, count, timeout) => {
+        assert.equal(count, 1);
+        assert.equal(timeout, 0);
+        fence.revents = ready ? GLib.IOCondition.IN : 0;
+        return ready ? 1 : 0;
+    });
+    const paint = (monitor, x) => {
+        monitor._container.x = x;
+        monitor.emit('notify::progress');
+        monitor.timeline.emit('new-frame');
+        time += 8500;
+        return monitor._container.parent.effect;
+    };
+    controller._switchWorkspaceBegin({}, 0);
+    const first = controller._switchData.monitors[0];
+    paint(first, 0);
+    assert.ok(paint(first, -30));
+    ready = false;
+    assert.equal(paint(first, -60), null);
+    ready = true;
+    assert.equal(paint(first, -90), null);
+    controller._finishWorkspaceSwitch(controller._switchData);
+    assert.deepEqual(closed, [10, 11]);
+
+    controller._switchWorkspaceBegin({}, 0);
+    const second = controller._switchData.monitors[0];
+    paint(second, 0);
+    assert.ok(paint(second, -30));
+    controller._finishWorkspaceSwitch(controller._switchData);
+    assert.deepEqual(closed, [10, 11, 12, 13]);
 });
 
 test('disable restores Activities and leaves no handler or actor behind', () => {
@@ -693,11 +753,21 @@ test('repeated lifecycle calls own one bar and restore only the Activities actor
     replacement.destroy();
 });
 
-test('disabling mid-gesture releases progress notifications from the old monitor group', () => {
+test('disabling mid-gesture releases the GPU fence and restores the original stacking order', t => {
+    const closed = [];
+    t.mock.method(gpuContext, 'get_latest_sync_fd', () => 20);
+    t.mock.method(globalThis.__stubs.GLib, 'close', fd => closed.push(fd));
     extension.enable();
     wm._workspaceAnimation._switchWorkspaceBegin({}, 0);
     const monitor = wm._workspaceAnimation._switchData.monitors[0];
+    const [viewport, sticky] = monitor.get_children();
+    monitor.emit('notify::progress');
+    monitor.timeline.emit('new-frame');
     extension.disable();
     assert.ok(!monitor.handlers.some(h => h.signal === 'notify::progress'));
+    assert.deepEqual(monitor.get_children(), [monitor._container, sticky]);
+    assert.ok(viewport.destroyed);
+    assert.ok(!monitor._container.destroyed);
     wm._workspaceAnimation._finishWorkspaceSwitch(wm._workspaceAnimation._switchData);
+    assert.deepEqual(closed, [20]);
 });

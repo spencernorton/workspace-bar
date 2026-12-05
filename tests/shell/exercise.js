@@ -21,8 +21,8 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         const selected = i === manager.get_active_workspace_index();
         return Boolean(button.child.style) === selected && Boolean(button._label.style) === selected;
     });
-    const hasBlur = monitor => monitor._workspaceGroups.some(
-        group => group.get_effect('workspace-bar-motion-blur') !== null);
+    const effectName = 'workspace-bar-motion-blur';
+    const hasBlur = monitor => monitor._container.get_parent().get_effect(effectName) !== null;
     let clickBlur = false;
     let badFrames = 0;
     const refreshRates = new Set();
@@ -46,6 +46,13 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
 
         tracker.emit('begin', Main.layoutManager.primaryIndex);
         const monitors = controller._switchData.monitors;
+        for (const monitor of monitors) {
+            const viewport = monitor._container.get_parent();
+            const {width, height} = Main.layoutManager.monitors[monitor.index];
+            const coversMonitor = viewport.width === width && viewport.height === height;
+            expect(viewport.get_parent() === monitor && viewport.clip_to_allocation && coversMonitor,
+                'Expected the slide to be clipped to the monitor');
+        }
         let blurred = false;
         for (let step = 1; step <= 24; step++) {
             tracker.emit('update', step / 32);
@@ -53,6 +60,8 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
             blurred ||= monitors.every(hasBlur);
         }
         expect(blurred, 'A moving swipe did not blur each participating monitor');
+        expect(monitors.every(m => m._workspaceGroups.every(g => g.get_effect(effectName) === null)),
+            'A workspace was captured separately from its monitor');
         await wait(250);
         expect(!monitors.some(hasBlur), 'A stationary swipe stayed blurred');
         tracker.emit('end', 120, 0);
