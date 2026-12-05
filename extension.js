@@ -37,6 +37,8 @@ const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.28, y: 0.08});
 const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.20, y: 1.0});
 // A display can paint several frames between touchpad position updates.
 const SWIPE_IDLE_MS = 40;
+// Sample GPU completion at most once every 8 ms across all moving monitors.
+const GPU_SAMPLE_US = 8000;
 
 class WorkspaceButton extends St.Button {
     static {
@@ -211,7 +213,50 @@ class WorkspaceMotionBlur extends Shell.GLSLEffect {
     }
 });
 
-function trackMonitorMotion(monitor, bar, tracks) {
+function createBlurBudget() {
+    const context = global.stage.context.get_backend().get_cogl_context();
+    const fence = new GLib.PollFD({fd: -1, events: GLib.IOCondition.IN});
+    let nextCheck = 0;
+    let ready = false;
+
+    function closeFence() {
+        if (fence.fd >= 0) {
+            GLib.close(fence.fd);
+            fence.fd = -1;
+        }
+    }
+
+    function allowsBlur(now) {
+        if (now < nextCheck)
+            return ready;
+
+        // A frame can be submitted on time while the GPU is still several
+        // frames behind. Poll the previous submission without waiting. Once
+        // it misses this budget, let Shell finish the switch at native cost.
+        if (fence.fd >= 0) {
+            ready = GLib.poll(fence, 1, 0) > 0 && (fence.revents & GLib.IOCondition.IN) !== 0;
+            closeFence();
+            if (!ready) {
+                nextCheck = Infinity;
+                return false;
+            }
+        }
+
+        fence.fd = context.get_latest_sync_fd();
+        if (fence.fd < 0) {
+            // Renderers without sync FDs use the regular frame-clock blur.
+            ready = true;
+            nextCheck = Infinity;
+        } else {
+            nextCheck = now + GPU_SAMPLE_US;
+        }
+        return ready;
+    }
+
+    return {allowsBlur, closeFence};
+}
+
+function trackMonitorMotion(monitor, bar, tracks, budget) {
     const vertical = global.workspace_manager.layout_rows === -1;
     const axis = vertical ? 'y' : 'x';
     const settings = St.Settings.get();
@@ -236,9 +281,10 @@ function trackMonitorMotion(monitor, bar, tracks) {
     timeline.connectObject('new-frame', () => {
         const position = container[axis];
         const now = GLib.get_monotonic_time();
+        const allowBlur = budget.allowsBlur(now);
         const elapsedMs = (now - lastMove) / 1000;
         if (position === lastPosition) {
-            if (trail && settings.enable_animations && elapsedMs < SWIPE_IDLE_MS)
+            if (allowBlur && trail && settings.enable_animations && elapsedMs < SWIPE_IDLE_MS)
                 return;
             timeline.stop();
             if (!trail)
@@ -251,7 +297,7 @@ function trackMonitorMotion(monitor, bar, tracks) {
             lastMove = now;
         }
 
-        if (trail) {
+        if (allowBlur && trail) {
             if (!effect) {
                 effect = new WorkspaceMotionBlur();
                 viewport.add_effect_with_name('workspace-bar-motion-blur', effect);
@@ -294,6 +340,7 @@ function installWorkspaceAnimationHook(bar) {
     const prepare = controller._prepareWorkspaceSwitch;
     const animate = controller.animateSwitch;
     const tracks = new Map();
+    let budget = null;
     // Keyboard, click, wheel and the already-bound swipe tracker all call
     // this method once the Shell knows which monitors will actually move.
     controller._prepareWorkspaceSwitch = function (...args) {
@@ -309,9 +356,11 @@ function installWorkspaceAnimationHook(bar) {
         if (primary >= 0 && primary < monitors.length - 1)
             monitors.push(monitors.splice(primary, 1)[0]);
 
-        if (St.Settings.get().enable_animations) {
+        if (monitors.length && St.Settings.get().enable_animations) {
+            budget = createBlurBudget();
+            monitors[0].connectObject('destroy', budget.closeFence, bar);
             for (const monitor of monitors)
-                trackMonitorMotion(monitor, bar, tracks);
+                trackMonitorMotion(monitor, bar, tracks, budget);
         }
         return result;
     };
@@ -333,6 +382,7 @@ function installWorkspaceAnimationHook(bar) {
     return () => {
         controller.animateSwitch = animate;
         controller._prepareWorkspaceSwitch = prepare;
+        budget?.closeFence();
         for (const stop of tracks.values())
             stop();
         tracks.clear();

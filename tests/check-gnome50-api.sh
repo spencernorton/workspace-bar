@@ -43,6 +43,7 @@ need(GObject.signal_lookup("clicked", St.Button) !== 0, "St.Button::clicked");
 need(GObject.signal_lookup("scroll-event", Clutter.Actor) !== 0, "Clutter.Actor::scroll-event");
 need(GObject.signal_lookup("button-press-event", Clutter.Actor) !== 0, "Clutter.Actor::button-press-event");
 need(typeof Clutter.Actor.prototype.insert_child_below === "function", "Clutter.Actor.insert_child_below");
+need(typeof Cogl.Context.prototype.get_latest_sync_fd === "function", "Cogl.Context.get_latest_sync_fd");
 for (const name of ["activate", "list_windows"])
     need(typeof Meta.Workspace.prototype[name] === "function", `Meta.Workspace.${name}`);
 need(GObject.signal_lookup("window-added", Meta.Workspace) !== 0, "Meta.Workspace::window-added");
