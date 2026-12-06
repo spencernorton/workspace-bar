@@ -653,6 +653,14 @@ test('a 240 Hz display holds sparse input, blurs visible workspaces, reverses an
         paint(28, -400);
         assert.equal(outgoing.effect._x, -28);
         assert.ok(incoming.effect && !outside.effect);
+        const displays = layoutManager.monitors;
+        try {
+            layoutManager.monitors = [];
+            paint(32, -500); // The old scene may tick once after output removal.
+            assert.ok(outgoing.effect && incoming.effect && !outside.effect);
+        } finally {
+            layoutManager.monitors = displays;
+        }
     } finally {
         controller._finishWorkspaceSwitch(controller._switchData);
     }

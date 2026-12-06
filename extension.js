@@ -469,7 +469,9 @@ function trackMonitorMotion(monitor, bar, tracks, frames) {
         const hold = Math.min(1, (SWIPE_IDLE_MS - (now - lastMove) / 1000) /
             (SWIPE_IDLE_MS - SWIPE_HOLD_MS));
         const exposure = trail * Math.max(0, hold);
-        const extent = Main.layoutManager.monitors[monitor.index][size];
+        // A disconnected output can lose its layout index one frame before
+        // Shell destroys this scene. Its workspace groups still own their size.
+        const extent = groups[0]?.actor[size] ?? 0;
         for (const group of groups) {
             const actor = group.actor;
             const offset = position + actor[axis];
