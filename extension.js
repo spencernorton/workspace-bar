@@ -12,6 +12,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -368,9 +369,10 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
 function prefersReveal() {
     const tracker = Shell.WindowTracker.get_default();
     return global.get_window_actors().some(({meta_window: window}) => {
-        if (window.skip_taskbar)
+        if (window.skip_taskbar || window.get_window_type() !== Meta.WindowType.NORMAL ||
+            window.is_override_redirect())
             return false;
-        if (window.is_fullscreen() || window.is_monitor_sized())
+        if (window.is_fullscreen())
             return true;
 
         const info = tracker.get_window_app(window)?.get_app_info();
@@ -379,8 +381,9 @@ function prefersReveal() {
         if ([window.get_wm_class(), window.get_wm_class_instance()].some(name =>
             name && (/^steam_app_\d+$/i.test(name) || (!info && /\.exe$/i.test(name)))))
             return true;
-        // Hand-launched renderers can lack both an app ID and a window class.
-        if (!info) {
+        // A hand-launched X11 renderer may lack both an app ID and a window
+        // class. Desktop surfaces and shell helpers must keep ordinary motion.
+        if (!info && window.get_client_type() === Meta.WindowClientType.X11) {
             const monitor = Main.layoutManager.monitors[window.get_monitor()];
             const rect = window.get_frame_rect();
             return monitor && rect.width * rect.height >= monitor.width * monitor.height / 4;
