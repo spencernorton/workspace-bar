@@ -97,8 +97,7 @@ export function accentPill({red, green, blue}) {
     return {background, foreground};
 }
 
-// Nine pixels of travel span at most ten consecutive texture samples.
-export const MAX_TRAIL = 9;
+export const MAX_TRAIL = 28;
 
 // Signed travel during an 8 ms exposure, in logical pixels.
 export function motionBlurDistance(delta, elapsedMs) {

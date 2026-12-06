@@ -4,13 +4,10 @@ All notable changes to Workspace Bar are documented here.
 
 ## Unreleased
 
-- Games, fullscreen windows and large unidentified X11 windows use a short directional reveal. Game text stays close to its final position, the monitors move together, and touchpad gestures keep their native travel.
-
-- Reversing a workspace switch picks up from its visible position on each monitor. The slide accelerates from rest and spends less time on the last few pixels.
-- Thin lines and text leave a continuous directional trail that tapers when a swipe pauses. Workspace transition backgrounds from other extensions work in either enable order.
-- Workspace switches composite the visible slide once per monitor and sample only the length of its motion trail, reducing rendering work with live video and translucent windows.
-- If the GPU falls behind, the current switch finishes with the native slide. The next switch checks for available rendering time again.
-- Moving windows and wallpaper pick up a short directional blur as the desktop accelerates and sharpen as it settles. Pausing or reversing a swipe follows the movement of the desktop.
+- Games, video and regular windows share the full-distance 360 ms workspace scroll. The directional trail follows an 8 ms exposure up to 28 logical pixels and clears at rest.
+- Wide trails reuse a GPU texture filtered along the direction of travel. Leading detail stays at native resolution. Quickly moving workspaces refresh changing contents about 30 times per second while their positions follow the display refresh rate.
+- The compositor prepares empty render targets between switches and releases them when displays change, animations turn off, or the system signals memory pressure.
+- Reversals pick up each monitor’s visible position. The monitors use a common animation clock when Shell owns their timing.
 - The top bar highlights the selected workspace immediately, including when skipping workspaces, changing direction mid-switch, or reordering the active workspace in the overview.
 - On high-refresh displays the blur stays steady between touchpad updates. Constant-speed travel reuses the current shader settings on each monitor.
 

@@ -12,8 +12,6 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
-import Meta from 'gi://Meta';
-import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -23,7 +21,6 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {
     accentPill,
     buildWorkspaceModel,
-    MAX_TRAIL,
     motionBlurDistance,
     workspaceAccessibleName,
 } from './model.js';
@@ -34,15 +31,18 @@ import {WorkspacesMenu} from './workspacesMenu.js';
 const EMPTY_OPACITY = 166;
 
 // Keep GNOME's slide and give it a short acceleration before it eases to rest.
-const WORKSPACE_ANIMATION_DURATION = 340;
-const GAME_REVEAL_DURATION = 240;
-const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.30, y: 0});
-const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.40, y: 1});
+const WORKSPACE_ANIMATION_DURATION = 360;
+const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.28, y: 0.08});
+const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.20, y: 1});
 // A display can paint several frames between touchpad position updates.
 const SWIPE_HOLD_MS = 22;
 const SWIPE_IDLE_MS = 40;
-// Sample GPU completion at most once every 8 ms across all moving monitors.
-const GPU_SAMPLE_US = 8000;
+// Broad motion hides individual video frames. Composite changing contents at
+// about 30 Hz during that part of the slide; the scroll uses every display tick.
+const SOURCE_INTERVAL_US = 32_000;
+const WIDE_TRAIL = 12;
+// Allocate one empty buffer pair per idle interval, outside switch animation.
+const BUFFER_WARMUP_INTERVAL_MS = 50;
 
 class WorkspaceButton extends St.Button {
     static {
@@ -182,139 +182,282 @@ class WorkspaceBar extends PanelMenu.Button {
     }
 }
 
-const WorkspaceMotionBlur = GObject.registerClass(
-class WorkspaceMotionBlur extends Shell.GLSLEffect {
-    _init() {
-        super._init();
-        this._exposure = this.get_uniform_location('exposure');
-    }
-
-    vfunc_build_pipeline() {
-        this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, 'uniform vec3 exposure;', `
-            vec2 uv = cogl_tex_coord_in[0].st;
-            // Adjacent texels keep a thin line continuous with either nearest
-            // or linear filtering. The fractional tail fades in its last tap.
-            float head = exposure.z + 1.0;
-            vec2 edge = 0.5 * abs(exposure.xy);
-            float total = head;
-            vec4 colour = head * texture2D(cogl_sampler0, uv);
-            for (int i = 1; i <= ${MAX_TRAIL}; i++) {
-                float weight = head - float(i);
-                if (weight <= 0.0)
-                    break;
-                vec2 tap = clamp(uv + float(i) * exposure.xy, edge, 1.0 - edge);
-                colour += weight * texture2D(cogl_sampler0, tap);
-                total += weight;
-            }
-            cogl_color_out = cogl_color_in * colour / total;
-        `, true);
-    }
-
-    setTrail(x, y) {
-        const viewport = this.get_actor();
-        const scale = viewport.get_resource_scale();
-        const stepX = Math.sign(x) / (viewport.width * scale);
-        const stepY = Math.sign(y) / (viewport.height * scale);
-        const reach = Math.min(MAX_TRAIL, (Math.abs(x) + Math.abs(y)) * scale);
-        if (stepX === this._stepX && stepY === this._stepY && reach === this._reach)
-            return;
-        this._stepX = stepX;
-        this._stepY = stepY;
-        this._reach = reach;
-        this.set_uniform_float(this._exposure, 3, [stepX, stepY, reach]);
-        this.queue_repaint();
-    }
-});
-
-function createBlurBudget() {
-    const context = global.stage.context.get_backend().get_cogl_context();
-    const fence = new GLib.PollFD({fd: -1, events: GLib.IOCondition.IN});
-    let nextCheck = 0;
-    let ready = false;
-
-    function closeFence() {
-        if (fence.fd >= 0) {
-            const fd = fence.fd;
-            fence.fd = -1;
-            try {
-                GLib.close(fd);
-            } catch (error) {
-                ready = false;
-                nextCheck = Infinity;
-                console.warn(`Workspace Bar could not close its GPU fence: ${error.message}`);
-            }
+// Cache only the soft tail at reduced resolution. The leading four texels
+// stay native, so a one-pixel line survives at every subpixel phase.
+const TRAIL_KERNEL = `
+    uniform float stepX, stepY, reach;
+    vec4 integrateTrail(vec2 uv, float start, float stop) {
+        float head = reach + 1.0;
+        float count = ceil(head);
+        float total = count * (head - 0.5 * (count - 1.0));
+        vec4 sum = vec4(0.0);
+        for (float i = start; i < stop; i += 2.0) {
+            float a = head - i;
+            float b = max(0.0, a - 1.0);
+            float pair = a + b;
+            sum += pair * texture2D(cogl_sampler0, uv + (i + b / pair) * vec2(stepX, stepY));
         }
+        return sum / total;
+    }`;
+
+const shaderSnippets = new Map();
+
+function makePass(context, source, code) {
+    let snippet = shaderSnippets.get(code);
+    if (!snippet) {
+        snippet = Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, TRAIL_KERNEL, null);
+        snippet.set_replace(code);
+        shaderSnippets.set(code, snippet);
     }
+    const pipeline = Cogl.Pipeline.new(context);
+    pipeline.add_snippet(snippet);
+    pipeline.set_layer_texture(0, source);
+    pipeline.set_layer_filters(0, Cogl.PipelineFilter.LINEAR, Cogl.PipelineFilter.LINEAR);
+    pipeline.set_layer_wrap_mode(0, Cogl.PipelineWrapMode.CLAMP_TO_EDGE);
+    return {pipeline, x: pipeline.get_uniform_location('stepX'),
+        y: pipeline.get_uniform_location('stepY'), reach: pipeline.get_uniform_location('reach')};
+}
 
-    function allowsBlur(now) {
-        if (now < nextCheck)
-            return ready;
+function renderTarget(context, width, height, logicalWidth, logicalHeight) {
+    const texture = Cogl.Texture2D.new_with_size(context, width, height);
+    const framebuffer = Cogl.Offscreen.new_with_texture(texture);
+    framebuffer.allocate();
+    framebuffer.set_viewport(0, 0, width, height);
+    framebuffer.orthographic(0, 0, logicalWidth, logicalHeight, -1, 1);
+    return {texture, framebuffer};
+}
 
-        // A frame can be submitted on time while the GPU is still several
-        // frames behind. Poll the previous submission without waiting. Once
-        // it misses this budget, let Shell finish the switch at native cost.
-        if (fence.fd >= 0) {
-            ready = GLib.poll(fence, 1, 0) > 0 && (fence.revents & GLib.IOCondition.IN) !== 0;
-            closeFence();
-            if (!ready) {
-                nextCheck = Infinity;
-                return false;
-            }
-        }
-
-        fence.fd = context.get_latest_sync_fd();
-        if (fence.fd < 0) {
-            // Renderers without sync FDs use the regular frame-clock blur.
-            ready = true;
-            nextCheck = Infinity;
-        } else {
-            nextCheck = now + GPU_SAMPLE_US;
-        }
-        return ready;
-    }
-
+function allocateFrame(context, width, height, scale, vertical) {
+    const w = Math.ceil(width * scale);
+    const h = Math.ceil(height * scale);
+    const source = renderTarget(context, w, h, width, height);
+    const tail = renderTarget(context, vertical ? w : Math.ceil(w / 4),
+        vertical ? Math.ceil(h / 4) : h, width, height);
+    const filter = makePass(context, source.texture, `
+        // Bilinear pairing integrates adjacent source texels exactly
+        // when the first tap is on a source texel center. A reduced
+        // target can otherwise miss every other one-pixel line.
+        vec2 uv = cogl_tex_coord_in[0].st;
+        vec2 stepSize = abs(vec2(stepX, stepY));
+        float texel = max(stepSize.x, stepSize.y);
+        vec2 axis = stepSize / texel;
+        float position = dot(uv, axis) / texel;
+        uv += (floor(position + 0.0001) + 0.5 - position) * stepSize;
+        cogl_color_out = integrateTrail(uv, 4.0, reach + 1.0);`);
+    filter.pipeline.set_blend('RGBA = ADD (SRC_COLOR, 0)');
+    const draw = makePass(context, source.texture, `
+        vec2 uv = cogl_tex_coord_in[0].st;
+        if (reach >= ${WIDE_TRAIL}.0)
+            cogl_color_out = cogl_color_in * (integrateTrail(uv, 0.0, 4.0) + texture2D(cogl_sampler1, uv));
+        else
+            cogl_color_out = cogl_color_in * integrateTrail(uv, 0.0, reach + 1.0);`);
+    draw.pipeline.set_layer_texture(1, tail.texture);
+    draw.pipeline.set_layer_filters(1, Cogl.PipelineFilter.LINEAR, Cogl.PipelineFilter.LINEAR);
+    draw.pipeline.set_layer_wrap_mode(1, Cogl.PipelineWrapMode.CLAMP_TO_EDGE);
     return {
-        allowsBlur,
-        closeFence,
-        get exhausted() { return !ready && nextCheck === Infinity; },
+        context, width, height, scale, vertical, w, h, source, tail, filter, draw,
+        redirect: Cogl.Pipeline.new(context),
+        opacity: 255,
+        color: new Cogl.Color(),
+        box: new Clutter.ActorBox({x1: 0, y1: 0, x2: width, y2: height}),
     };
 }
 
-function trackMonitorMotion(monitor, bar, tracks, budget) {
+// At most two workspaces intersect a monitor. Their cleared color targets
+// survive collections between switches and are dropped on memory pressure,
+// a display configuration change, reduced motion or extension disable.
+class WorkspaceFrames {
+    constructor() {
+        this.slots = [];
+        this.pendingClear = new Set();
+        this.clearId = 0;
+    }
+
+    prepare(slot, context, width, height, scale, vertical) {
+        let frame = this.slots[slot];
+        if (!frame || frame.width !== width || frame.height !== height ||
+            frame.scale !== scale || frame.vertical !== vertical || frame.context !== context) {
+            frame = allocateFrame(context, width, height, scale, vertical);
+            this.slots[slot] = frame;
+        }
+        return frame;
+    }
+
+    acquire(context, width, height, scale, vertical) {
+        if (this.retired)
+            return null;
+        for (let slot = 0; slot < 2; slot++) {
+            if (this.slots[slot]?.busy)
+                continue;
+            const frame = this.prepare(slot, context, width, height, scale, vertical);
+            frame.busy = true;
+            this.pendingClear.delete(frame);
+            return frame;
+        }
+        return null;
+    }
+
+    release(frame) {
+        frame.busy = false;
+        this.pendingClear.add(frame);
+        if (!this.clearId) {
+            this.clearId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                this.clearId = 0;
+                this.clearReleased();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    clearReleased() {
+        for (const {source, tail} of this.pendingClear) {
+            source.framebuffer.clear4f(Cogl.BufferBit.COLOR, 0, 0, 0, 0);
+            tail.framebuffer.clear4f(Cogl.BufferBit.COLOR, 0, 0, 0, 0);
+        }
+        this.pendingClear.clear();
+    }
+
+    destroy() {
+        this.retired = true;
+        if (this.clearId) {
+            GLib.Source.remove(this.clearId);
+            this.clearId = 0;
+        }
+        this.clearReleased();
+        this.slots.length = 0;
+    }
+}
+
+const WorkspaceMotionBlur = GObject.registerClass(
+class WorkspaceMotionBlur extends Clutter.Effect {
+    setTrail(x, y) {
+        const scale = this.get_actor().get_resource_scale();
+        x = Math.sign(x) * Math.round(Math.abs(x) * scale);
+        y = Math.sign(y) * Math.round(Math.abs(y) * scale);
+        if (this._x === x && this._y === y)
+            return;
+        this._x = x;
+        this._y = y;
+        this.queue_repaint();
+    }
+
+    invalidateSource() {
+        this._fresh = false;
+        this.queue_repaint();
+    }
+
+    release() {
+        if (this._frame) {
+            this.frames.release(this._frame);
+            this._frame = null;
+        }
+        this._fresh = false;
+    }
+
+    vfunc_paint(node, context, flags) {
+        const actor = this.get_actor();
+        const x = this._x || 0;
+        const y = this._y || 0;
+        if ((!x && !y) || (flags & Clutter.EffectPaintFlags.BYPASS_EFFECT) || this._failed) {
+            this._fresh = false;
+            node.add_child(new Clutter.ActorNode(actor, -1));
+            return;
+        }
+        const {width, height} = actor;
+        const scale = actor.get_resource_scale();
+        const vertical = y !== 0;
+        let f = this._frame;
+        if (!f || f.width !== width || f.height !== height || f.scale !== scale || f.vertical !== vertical) {
+            this.release();
+            if (width > 0 && height > 0) {
+                this.frames ??= new WorkspaceFrames();
+                try {
+                    f = this.frames.acquire(context.get_framebuffer().get_context(), width, height, scale, vertical);
+                } catch {
+                    this._failed = true;
+                    f = null;
+                }
+            } else {
+                f = null;
+            }
+            if (!f) {
+                node.add_child(new Clutter.ActorNode(actor, -1));
+                return;
+            }
+            this._frame = f;
+        }
+        const signed = x || y;
+        const reach = Math.abs(signed);
+        const changed = !this._fresh || signed !== this._signed;
+        this._signed = signed;
+        if (changed) {
+            for (const pass of [f.draw, f.filter]) {
+                pass.pipeline.set_uniform_1f(pass.x, Math.sign(x) / f.w);
+                pass.pipeline.set_uniform_1f(pass.y, Math.sign(y) / f.h);
+                pass.pipeline.set_uniform_1f(pass.reach, reach);
+            }
+        }
+        this._pending ||= !!(flags & Clutter.EffectPaintFlags.ACTOR_DIRTY);
+        const now = GLib.get_monotonic_time();
+        const capture = !this._fresh || (this._pending &&
+            (reach < WIDE_TRAIL || now - this._captured >= SOURCE_INTERVAL_US));
+        if (capture) {
+            const source = Clutter.LayerNode.new_to_framebuffer(f.source.framebuffer, f.redirect);
+            source.add_child(new Clutter.ActorNode(actor, 255));
+            node.add_child(source);
+            this._captured = now;
+            this._pending = false;
+            this._fresh = true;
+        }
+        if (reach >= WIDE_TRAIL && (capture || changed)) {
+            const layer = Clutter.LayerNode.new_to_framebuffer(f.tail.framebuffer, f.redirect);
+            const filter = Clutter.PipelineNode.new(f.filter.pipeline);
+            filter.add_rectangle(f.box);
+            layer.add_child(filter);
+            node.add_child(layer);
+        }
+        const opacity = actor.get_paint_opacity();
+        if (f.opacity !== opacity) {
+            const value = opacity / 255;
+            f.color.init_from_4f(value, value, value, value);
+            f.draw.pipeline.set_color(f.color);
+            f.opacity = opacity;
+        }
+        const output = Clutter.PipelineNode.new(f.draw.pipeline);
+        output.add_rectangle(f.box);
+        node.add_child(output);
+    }
+});
+
+function trackMonitorMotion(monitor, bar, tracks, frames) {
     const vertical = global.workspace_manager.layout_rows === -1;
     const axis = vertical ? 'y' : 'x';
+    const size = vertical ? 'height' : 'width';
     const settings = St.Settings.get();
     const container = monitor._container;
-    const {width, height} = Main.layoutManager.monitors[monitor.index];
-    // Capture just the visible slide in one full-resolution texture. A live
-    // window can invalidate its workspace on every video frame. Redirecting
-    // each workspace separately also paints the parts already off screen.
-    const viewport = new Clutter.Actor({width, height, clip_to_allocation: true});
-    monitor.insert_child_below(viewport, container);
-    monitor.remove_child(container);
-    viewport.add_child(container);
-
+    const groups = monitor._workspaceGroups.map(actor => ({actor, effect: null}));
+    for (const group of groups) {
+        const invalidate = () => group.effect?.invalidateSource();
+        group.actor.connectObject('child-added', invalidate, 'child-removed', invalidate,
+            'notify::width', invalidate, 'notify::height', invalidate,
+            'resource-scale-changed', invalidate, 'notify::color-state', invalidate, bar);
+    }
     const timeline = new Clutter.Timeline({actor: monitor, duration: 1000, repeat_count: -1});
-    let effect = null;
-    let lastPosition = null;
-    let lastMove = 0;
+    let lastPosition = container[axis];
+    let lastMove = GLib.get_monotonic_time();
     let moveInterval = 1000 / 60;
     let trail = 0;
 
-    // Use the elapsed time between position changes. Repeated frames on a
-    // fast display have no new input to contribute to the velocity estimate.
     timeline.connectObject('new-frame', () => {
         const position = container[axis];
         const now = GLib.get_monotonic_time();
-        const allowBlur = budget.allowsBlur(now);
         const elapsedMs = (now - lastMove) / 1000;
         if (position !== lastPosition) {
-            // The first nudge after a pause has no recent input cadence.
             if (elapsedMs >= SWIPE_IDLE_MS)
                 moveInterval = Math.max(moveInterval, SWIPE_HOLD_MS);
-            else if (lastPosition !== null && elapsedMs > 0)
+            else if (elapsedMs > 0)
                 moveInterval = elapsedMs;
-            trail = lastPosition !== null && settings.enable_animations
+            trail = settings.enable_animations
                 ? motionBlurDistance(position - lastPosition, moveInterval) : 0;
             lastPosition = position;
             lastMove = now;
@@ -323,125 +466,52 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
             timeline.stop();
         }
 
-        if (budget.exhausted)
-            timeline.stop();
-        if (allowBlur && trail) {
-            if (!effect) {
-                effect = new WorkspaceMotionBlur();
-                viewport.add_effect_with_name('workspace-bar-motion-blur', effect);
+        const hold = Math.min(1, (SWIPE_IDLE_MS - (now - lastMove) / 1000) /
+            (SWIPE_IDLE_MS - SWIPE_HOLD_MS));
+        const exposure = trail * Math.max(0, hold);
+        // A disconnected output can lose its layout index one frame before
+        // Shell destroys this scene. Its workspace groups still own their size.
+        const extent = groups[0]?.actor[size] ?? 0;
+        for (const group of groups) {
+            const actor = group.actor;
+            const offset = position + actor[axis];
+            if (exposure && offset < extent && offset + actor[size] > 0) {
+                if (!group.effect) {
+                    group.effect = new WorkspaceMotionBlur();
+                    group.effect.frames = frames;
+                    actor.add_effect_with_name('workspace-bar-motion-blur', group.effect);
+                }
+                group.effect.setTrail(vertical ? 0 : exposure, vertical ? exposure : 0);
+            } else if (group.effect) {
+                group.effect.release();
+                actor.remove_effect(group.effect);
+                group.effect = null;
             }
-            // A normal gap between input samples holds the exposure. Once
-            // the hand pauses, taper it to zero across the remaining frames.
-            const hold = Math.min(1, (SWIPE_IDLE_MS - (now - lastMove) / 1000) /
-                (SWIPE_IDLE_MS - SWIPE_HOLD_MS));
-            const visibleTrail = trail * hold;
-            effect.setTrail(vertical ? 0 : visibleTrail, vertical ? visibleTrail : 0);
-        } else if (effect) {
-            viewport.remove_effect(effect);
-            effect = null;
         }
     }, monitor);
 
     monitor.connectObject(
         'notify::progress', () => {
-            if (!budget.exhausted && !timeline.is_playing())
+            if (!timeline.is_playing())
                 timeline.start();
         },
         'destroy', () => {
             timeline.stop();
+            for (const group of groups)
+                group.effect?.release();
             tracks.delete(monitor);
         }, bar);
-
-    // GNOME destroys the whole monitor group at the end of a switch. If
-    // disabled mid-gesture, put the container back below the sticky windows.
     tracks.set(monitor, () => {
         monitor.disconnectObject(bar);
         timeline.disconnectObject(monitor);
         timeline.stop();
-        viewport.remove_child(container);
-        monitor.insert_child_below(container, viewport);
-        viewport.destroy();
-    });
-}
-
-// Check once per switch, including games on another workspace sharing the
-// same GPU. Steam and standalone Wine games may have no matching desktop file.
-function prefersReveal() {
-    const tracker = Shell.WindowTracker.get_default();
-    return global.get_window_actors().some(({meta_window: window}) => {
-        if (window.skip_taskbar || window.get_window_type() !== Meta.WindowType.NORMAL ||
-            window.is_override_redirect())
-            return false;
-        if (window.is_fullscreen())
-            return true;
-
-        const info = tracker.get_window_app(window)?.get_app_info();
-        if (info?.get_categories()?.split(';').includes('Game'))
-            return true;
-        if ([window.get_wm_class(), window.get_wm_class_instance()].some(name =>
-            name && (/^steam_app_\d+$/i.test(name) || (!info && /\.exe$/i.test(name)))))
-            return true;
-        // A hand-launched X11 renderer may lack both an app ID and a window
-        // class. Desktop surfaces and shell helpers must keep ordinary motion.
-        if (!info && window.get_client_type() === Meta.WindowClientType.X11) {
-            const monitor = Main.layoutManager.monitors[window.get_monitor()];
-            const rect = window.get_frame_rect();
-            return monitor && rect.width * rect.height >= monitor.width * monitor.height / 4;
+        for (const {actor, effect} of groups) {
+            actor.disconnectObject(bar);
+            if (effect) {
+                effect.release();
+                actor.remove_effect(effect);
+            }
         }
-        return false;
-    });
-}
-
-// Reveal two live workspaces through complementary rectangular clips. Only
-// their common edge crosses the screen. Keep text on the moving surfaces
-// close to its final position and give the edge a narrow, soft shadow.
-function trackGameReveal(monitor, bar, tracks) {
-    const groups = monitor._workspaceGroups;
-    const [start, end] = monitor.getSnapPoints();
-    const {width, height} = Main.layoutManager.monitors[monitor.index];
-    const vertical = global.workspace_manager.layout_rows === -1;
-    const axis = vertical ? 'y' : 'x';
-    const translation = vertical ? 'translation_y' : 'translation_x';
-    const direction = Math.sign(groups[1][axis] - groups[0][axis]);
-    const length = vertical ? height : width;
-    const travel = Math.min(64, length * 0.06);
-    const edge = new St.Widget({
-        style_class: vertical ? 'workspace-bar-reveal-vertical' : 'workspace-bar-reveal-horizontal',
-        width: vertical ? width : 24,
-        height: vertical ? 24 : height,
-        reactive: false,
-    });
-    monitor.insert_child_above(edge, monitor._container);
-
-    function update() {
-        const fraction = Math.max(0, Math.min(1, (monitor.progress - start) / (end - start)));
-        const split = Math.round(length * (direction > 0 ? 1 - fraction : fraction));
-        for (let i = 0; i < 2; i++) {
-            const group = groups[i];
-            const leading = direction > 0 ? i === 0 : i === 1;
-            const offset = Math.round((i - fraction) * direction * travel);
-            const from = (leading ? 0 : split) - offset;
-            const span = leading ? split : length - split;
-            group[translation] = offset - (monitor._container[axis] + group[axis]);
-            if (vertical)
-                group.set_clip(0, from, width, span);
-            else
-                group.set_clip(from, 0, span, height);
-        }
-        edge[translation] = split;
-        edge.opacity = Math.round(255 * Math.min(1, fraction * 8, (1 - fraction) * 8));
-    }
-
-    update();
-    monitor.connectObject('notify::progress', update,
-        'destroy', () => tracks.delete(monitor), bar);
-    tracks.set(monitor, () => {
-        monitor.disconnectObject(bar);
-        for (const group of groups) {
-            group[translation] = 0;
-            group.remove_clip();
-        }
-        edge.destroy();
     });
 }
 
@@ -472,7 +542,7 @@ function wrapMethod(controller, name, wrap) {
 }
 
 // A peer can redirect a switch or change the layout. Check the native scene
-// before carrying over its progress or its visual treatment.
+// before carrying over its progress.
 function matchesInterruption(monitors, saved) {
     return saved && monitors.every(monitor => {
         const groups = monitor._workspaceGroups;
@@ -483,10 +553,9 @@ function matchesInterruption(monitors, saved) {
     });
 }
 
-function retimeSlide(monitors, saved, reveal) {
+function retimeSlide(monitors, saved) {
     const resume = matchesInterruption(monitors, saved);
-    const baseDuration = reveal ? GAME_REVEAL_DURATION : WORKSPACE_ANIMATION_DURATION;
-    let duration = baseDuration * St.Settings.get().slow_down_factor;
+    let duration = WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor;
     if (resume) {
         const primary = monitors.find(m => m.index === Main.layoutManager.primaryIndex);
         const transition = primary?.get_transition('progress');
@@ -499,7 +568,7 @@ function retimeSlide(monitors, saved, reveal) {
             }
         }
     }
-    const shareClock = reveal && monitors.length > 1 &&
+    const shareClock = monitors.length > 1 &&
         monitors.every(m => m.get_transition('progress')?.get_actor() === m);
     for (const monitor of monitors) {
         const transition = monitor.get_transition('progress');
@@ -529,10 +598,63 @@ function installWorkspaceAnimationHook(bar) {
         return null;
 
     const tracks = new Map();
-    let budget = null;
-    let reveal = false;
-    let game = false;
-    let inAnimateSwitch = false;
+    const framePools = new Map();
+    let warmupId = 0;
+    function poolFor(index) {
+        if (!framePools.has(index))
+            framePools.set(index, new WorkspaceFrames());
+        return framePools.get(index);
+    }
+
+    function discardPools() {
+        if (warmupId) {
+            GLib.Source.remove(warmupId);
+            warmupId = 0;
+        }
+        for (const pool of framePools.values())
+            pool.destroy();
+        framePools.clear();
+    }
+
+    function warmDisplayBuffers() {
+        discardPools();
+        if (!St.Settings.get().enable_animations)
+            return;
+        const layout = Main.layoutManager;
+        const monitors = bar._mutterSettings.get_boolean('workspaces-only-on-primary')
+            ? layout.monitors.filter(m => m.index === layout.primaryIndex) : layout.monitors;
+        if (!monitors.length)
+            return;
+        // Give each display one slot before preparing its second. A switch
+        // starting during setup can still acquire either slot on demand.
+        let next = 0;
+        warmupId = GLib.timeout_add(GLib.PRIORITY_LOW, BUFFER_WARMUP_INTERVAL_MS, () => {
+            const monitor = monitors[next % monitors.length];
+            const slot = Math.floor(next / monitors.length);
+            const pool = poolFor(monitor.index);
+            if (!controller._switchData && !pool.slots[slot]) {
+                try {
+                    const context = global.stage.get_context().get_backend().get_cogl_context();
+                    pool.prepare(slot, context, monitor.width, monitor.height,
+                        Math.ceil(monitor.geometry_scale), global.workspace_manager.layout_rows === -1);
+                } catch {
+                    // A display may be going away. Normal paint can retry
+                    // with the actual actor allocation and rendering context.
+                }
+            }
+            if (++next < 2 * monitors.length)
+                return GLib.SOURCE_CONTINUE;
+            warmupId = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    Main.layoutManager.connectObject('monitors-changed', warmDisplayBuffers, bar);
+    global.workspace_manager.connectObject('notify::layout-rows', warmDisplayBuffers, bar);
+    bar._mutterSettings.connectObject('changed::workspaces-only-on-primary', warmDisplayBuffers, bar);
+    St.Settings.get().connectObject('notify::enable-animations', warmDisplayBuffers, bar);
+    Gio.MemoryMonitor.dup_default().connectObject('low-memory-warning', discardPools, bar);
+    warmDisplayBuffers();
     let interrupted = null;
     let paintId = 0;
     function clearInterrupted() {
@@ -557,32 +679,10 @@ function installWorkspaceAnimationHook(bar) {
         if (primary >= 0 && primary < monitors.length - 1)
             monitors.push(monitors.splice(primary, 1)[0]);
 
-        reveal = false;
-        game = false;
-        if (!monitors.length || !St.Settings.get().enable_animations)
-            return result;
-
-        game = matchesInterruption(monitors, interrupted)
-            ? interrupted.game : prefersReveal();
-        if (game) {
-            // Direct touchpad gestures keep Shell's one-to-one slide. Avoid
-            // capturing any monitor or starting a blur timeline in either case.
-            const axis = global.workspace_manager.layout_rows === -1 ? 'y' : 'x';
-            if (inAnimateSwitch && monitors.every(m => {
-                const groups = m._workspaceGroups;
-                return m._container.get_parent() === m && groups?.length === 2 &&
-                    groups[0][axis] !== groups[1][axis] &&
-                    groups.every(g => !g['has-clip'] && !g.translation_x && !g.translation_y);
-            })) {
-                reveal = true;
-                for (const monitor of monitors)
-                    trackGameReveal(monitor, bar, tracks);
+        if (St.Settings.get().enable_animations) {
+            for (const monitor of monitors) {
+                trackMonitorMotion(monitor, bar, tracks, poolFor(monitor.index));
             }
-        } else {
-            budget = createBlurBudget();
-            monitors[0].connectObject('destroy', budget.closeFence, bar);
-            for (const monitor of monitors)
-                trackMonitorMotion(monitor, bar, tracks, budget);
         }
         return result;
     });
@@ -609,7 +709,6 @@ function installWorkspaceAnimationHook(bar) {
             interrupted = {
                 first: first.workspace, second: second.workspace, fractions,
                 dx: Math.sign(second.x - first.x), dy: Math.sign(second.y - first.y),
-                game,
             };
             paintId = global.stage.connect('after-paint', clearInterrupted);
         }
@@ -618,16 +717,13 @@ function installWorkspaceAnimationHook(bar) {
 
     const undoAnimate = wrapMethod(controller, 'animateSwitch', animate => function (...args) {
         const saved = interrupted;
-        const previous = inAnimateSwitch;
-        inAnimateSwitch = true;
         try {
             const result = animate.apply(this, args);
             // A synchronous switch has already destroyed the monitor groups.
             if (this._switchData)
-                retimeSlide(this._switchData.monitors, interrupted === saved ? saved : null, reveal);
+                retimeSlide(this._switchData.monitors, interrupted === saved ? saved : null);
             return result;
         } finally {
-            inAnimateSwitch = previous;
             if (interrupted === saved)
                 clearInterrupted();
         }
@@ -638,10 +734,10 @@ function installWorkspaceAnimationHook(bar) {
         undoAnimate();
         undoCancel();
         undoPrepare();
-        budget?.closeFence();
         for (const stop of tracks.values())
             stop();
         tracks.clear();
+        discardPools();
     };
 }
 

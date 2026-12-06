@@ -6,38 +6,69 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-// Paint one white pixel against black with the effect used by a real swipe.
-// Point sampling would split it into separate, disconnected copies.
+async function readStage(rect) {
+    const content = global.stage.paint_to_content(rect, 1, null, Clutter.PaintFlag.NO_CURSORS);
+    const stream = Gio.MemoryOutputStream.new_resizable();
+    try {
+        return await Shell.Screenshot.composite_to_stream(
+            content.get_texture(), 0, 0, rect.width, rect.height, 1, null, 0, 0, 1, stream);
+    } finally {
+        stream.close(null);
+    }
+}
+
+// A one-pixel light on black exposes missing samples, double images, and blur
+// in the perpendicular direction. Paint all four texel phases and both axes.
 async function checkTrailPixels(Effect, {wait, expect}) {
     const card = new St.Widget({
-        x: 100, y: 120, width: 64, height: 16, style: 'background-color: black;',
+        x: 100, y: 120, width: 160, height: 160, style: 'background-color: black;',
     });
-    card.add_child(new St.Widget({x: 32, width: 1, height: 16, style: 'background-color: white;'}));
+    const dot = new St.Widget({x: 80, y: 80, width: 1, height: 1, style: 'background-color: white;'});
+    card.add_child(dot);
     Main.uiGroup.add_child(card);
     try {
         const effect = new Effect();
         card.add_effect(effect);
         await wait(30);
-        for (const direction of [-1, 1, 0]) {
-            effect.setTrail(direction * 9, 0);
-            const [x, y] = card.get_transformed_position();
-            const rect = new Mtk.Rectangle({x: Math.round(x) + 16, y: Math.round(y) + 8, width: 32, height: 1});
-            const content = global.stage.paint_to_content(rect, 1, null, Clutter.PaintFlag.NO_CURSORS);
-            const stream = Gio.MemoryOutputStream.new_resizable();
-            const pixbuf = await Shell.Screenshot.composite_to_stream(
-                content.get_texture(), 0, 0, 32, 1, 1, null, 0, 0, 1, stream);
-            stream.close(null);
-            const pixels = pixbuf.get_pixels();
-            const samples = Array.from({length: 32}, (_, x) => pixels[x * pixbuf.get_n_channels()]);
-            const lit = samples.map((v, x) => v > 1 ? x : -1).filter(x => x >= 0);
-            if (direction === 0) {
-                expect(lit.length === 1 && lit[0] === 16, 'A stationary line was blurred');
-                continue;
+        for (const vertical of [false, true]) {
+            for (const offset of [0, 1, 2, 3]) {
+                dot.set_position(80 + offset, 80 + offset);
+                for (const trail of [-28, 9, 28, 0]) {
+                    effect.setTrail(vertical ? 0 : trail, vertical ? trail : 0);
+                    await wait(20);
+                    const [x, y] = card.get_transformed_position();
+                    const rect = new Mtk.Rectangle({x: Math.round(x), y: Math.round(y), width: 160, height: 160});
+                    const pixbuf = await readStage(rect);
+                    if (Math.abs(trail) === 28) {
+                        const source = effect._frame?.source.texture;
+                        const strip = effect._frame?.tail.texture;
+                        expect(strip && strip.get_width() === (vertical ? source.get_width() : Math.ceil(source.get_width() / 4)) &&
+                            strip.get_height() === (vertical ? Math.ceil(source.get_height() / 4) : source.get_height()),
+                        'A wide trail did not use the reduced directional texture');
+                    }
+                    const pixels = pixbuf.get_pixels();
+                    const line = 80 + offset;
+                    const read = (i, across) => {
+                        i += line - 36;
+                        const px = vertical ? across : i;
+                        const py = vertical ? i : across;
+                        return pixels[py * pixbuf.get_rowstride() + px * pixbuf.get_n_channels()];
+                    };
+                    const samples = Array.from({length: 73}, (_, i) => read(i, line));
+                    const lit = samples.flatMap((v, i) => v > 1 ? [i] : []);
+                    const tag = `${vertical ? 'vertical' : 'horizontal'} trail ${trail}, phase ${offset}: ${lit}`;
+                    expect(lit.length > 0, `The light disappeared at ${tag}`);
+                    expect(samples.every((_v, i) => read(i, line - 1) < 2 && read(i, line + 1) < 2),
+                        `Blur crossed the direction of travel at ${tag}`);
+                    if (!trail) {
+                        expect(lit.length === 1 && lit[0] === 36, `The light stayed blurred at ${tag}`);
+                    } else {
+                        const head = trail > 0 ? lit.at(-1) : lit[0];
+                        expect(Math.abs(head - 36) <= 1 && lit.length >= Math.abs(trail) * 0.65 &&
+                            lit.at(-1) - lit[0] + 1 === lit.length, `Broken directional exposure at ${tag}`);
+                    }
+                }
             }
-            expect(lit.length >= 4 && lit.at(-1) - lit[0] + 1 === lit.length,
-                `Unexpected trail at ${direction} (${lit.join(', ')})`);
-            expect((direction < 0 ? lit[0] : lit.at(-1)) === 16,
-                'The trail extended ahead of the moving line');
         }
     } finally {
         card.destroy();
@@ -101,9 +132,7 @@ async function checkInterruptedScenes(controller, buttons, {wait, expect}) {
     }
 }
 
-// Keep a real fullscreen client on workspace zero. Paint two solid cards in
-// the temporary GNOME groups to catch holes, overlaps and a hard shadow edge.
-async function checkGameReveal(controller, buttons, {wait, expect}) {
+async function checkFullscreenScroll(controller, buttons, {wait, expect}) {
     const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.NONE});
     launcher.setenv('WAYLAND_DISPLAY', 'workspace-bar-test', true);
     launcher.setenv('GDK_BACKEND', 'wayland', true);
@@ -111,77 +140,79 @@ async function checkGameReveal(controller, buttons, {wait, expect}) {
     const script = Gio.File.new_for_uri(import.meta.url).get_parent().get_child('game-client.js');
     const client = launcher.spawnv(['gjs', '-m', script.get_path()]);
     try {
-        const fullscreen = () => global.get_window_actors().some(({meta_window: w}) =>
+        const fullscreen = () => global.get_window_actors().find(({meta_window: w}) =>
             w.get_pid() === Number(client.get_identifier()) && w.is_fullscreen() &&
             w.get_compositor_private()?.mapped);
         for (let i = 0; i < 100 && !fullscreen(); i++)
             await wait(50);
-        expect(fullscreen(), 'The fullscreen client did not map');
+        const game = fullscreen()?.meta_window;
+        expect(game, 'The fullscreen client did not map');
         // Let the initial map animation finish before exercising a running client.
         await wait(350);
         buttons[1].emit('clicked', 1);
         const monitors = controller._switchData.monitors;
-        const positions = new Map();
         for (const monitor of monitors) {
-            expect(monitor._container.get_parent() === monitor, 'The game scene used a blur viewport');
             const transition = monitor.get_transition('progress');
+            expect(transition.get_duration() === 360, 'Fullscreen changed the scroll duration');
             if (monitors.length > 1) {
                 expect(transition.get_actor() === global.stage && transition.get_animatable() === monitor,
-                    'The game views did not share a clock with independent targets');
+                    'The monitors did not share a clock with independent targets');
             }
-            transition.pause();
+        }
+        let moving = false;
+        for (let i = 0; i < 30 && !moving; i++) {
+            await wait(5);
+            moving = controller._switchData?.monitors.every(m =>
+                m._workspaceGroups.some(g => g.get_effect('workspace-bar-motion-blur')));
+        }
+        expect(moving, 'The fullscreen scroll did not produce a motion trail');
+        const positions = new Map();
+        for (const monitor of monitors) {
+            monitor.get_transition('progress').pause();
             const [a, b] = monitor.getSnapPoints();
             monitor.progress = (a + b) / 2;
-            const {width, height} = Main.layoutManager.monitors[monitor.index];
-            for (const [i, group] of monitor._workspaceGroups.entries()) {
-                group.add_child(new St.Widget({
-                    width, height, style: `background-color: ${i ? 'blue' : 'red'};`,
-                }));
-            }
-            const first = monitor._workspaceGroups[0];
-            const position = first.x + first.translation_x + monitor._container.x;
-            expect(Math.abs(position) <= 32, 'Game content moved too far at the midpoint');
-            positions.set(monitor.index, position);
         }
-        await wait(60);
+        await wait(40);
         for (const monitor of monitors) {
-            const {x, y, width, height} = Main.layoutManager.monitors[monitor.index];
-            const rect = new Mtk.Rectangle({x, y: y + Math.floor(height / 2), width, height: 1});
-            const texture = global.stage.paint_to_content(rect, 1, null, Clutter.PaintFlag.NO_CURSORS).get_texture();
-            const stream = Gio.MemoryOutputStream.new_resizable();
-            const pixbuf = await Shell.Screenshot.composite_to_stream(texture, 0, 0, width, 1, 1, null, 0, 0, 1, stream);
-            stream.close(null);
-            const pixels = pixbuf.get_pixels();
-            const stride = pixbuf.get_n_channels();
-            const split = Math.round(width / 2);
-            for (let col = 0; col < width; col++) {
-                const offset = col * stride;
-                const channel = col < split ? 0 : 2;
-                expect(pixels[offset + channel] > 150 && pixels[offset + 2 - channel] < 40,
-                    `Unexpected reveal pixel on monitor ${monitor.index} at ${col}`);
+            const group = monitor._workspaceGroups[0];
+            const [screenX] = group.get_transformed_position();
+            const geometry = Main.layoutManager.monitors[monitor.index];
+            const expected = monitor._container.x + group.x;
+            expect(Math.abs(expected) >= geometry.width * 0.45 &&
+                Math.abs(screenX - geometry.x - expected) <= 1,
+            `Fullscreen content did not travel with workspace ${group.workspace.index()} (${screenX}, ${geometry.x}, ${expected})`);
+            if (monitor.index === game.get_monitor()) {
+                // Sample halfway across the visible portion of the actual client.
+                const left = Math.max(screenX, geometry.x);
+                const right = Math.min(screenX + geometry.width, geometry.x + geometry.width);
+                const x = Math.floor((left + right) / 2);
+                const y = Math.floor(geometry.y + geometry.height / 2);
+                const pixel = (await readStage(new Mtk.Rectangle({x, y, width: 1, height: 1}))).get_pixels();
+                const blue = x - screenX >= geometry.width / 2;
+                expect(pixel[blue ? 2 : 1] > 150 && pixel[blue ? 1 : 2] < 110,
+                    `The sliding fullscreen client lost its contents at ${x},${y}: ${pixel.slice(0, 3)}`);
             }
-            expect(pixels[(split + 30) * stride + 2] > pixels[(split + 1) * stride + 2] + 10,
-                'The reveal edge did not feather into the destination');
+            positions.set(monitor.index, expected);
         }
         buttons[0].emit('clicked', 1);
         for (const monitor of controller._switchData.monitors) {
-            const group = monitor._workspaceGroups[0];
-            const position = group.x + group.translation_x + monitor._container.x;
-            expect(Math.abs(position - positions.get(monitor.index)) <= 1, 'The game reveal jumped on reversal');
+            const position = monitor._container.x + monitor._workspaceGroups[0].x;
+            expect(Math.abs(position - positions.get(monitor.index)) <= 1, 'The fullscreen reversal jumped');
         }
-        await wait(350);
+        await wait(450);
         const tracker = controller._swipeTracker;
         tracker.emit('begin', Main.layoutManager.primaryIndex);
         tracker.emit('update', 0.25);
+        await wait(20);
         for (const monitor of controller._switchData.monitors) {
-            expect(monitor._container.get_parent() === monitor &&
-                monitor._workspaceGroups.every(g => !g.translation_x && !g['has-clip']),
-            'A game gesture changed the native slide');
+            expect(Math.abs(monitor.progress - 0.25) < 0.01 &&
+                monitor._workspaceGroups.some(g => g.get_effect('workspace-bar-motion-blur')),
+            'The fullscreen gesture lost its travel or blur');
         }
         tracker.emit('end', 120, 0);
         for (let i = 0; i < 40 && controller._switchData; i++)
             await wait(25);
-        expect(!controller._switchData, 'The game gesture did not finish before closing the client');
+        expect(!controller._switchData, 'The fullscreen gesture did not finish');
     } finally {
         client.force_exit();
         client.wait(null);
@@ -208,7 +239,7 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         return Boolean(button.child.style) === selected && Boolean(button._label.style) === selected;
     });
     const effectName = 'workspace-bar-motion-blur';
-    const hasBlur = monitor => monitor._container.get_parent().get_effect(effectName) !== null;
+    const hasBlur = monitor => monitor._workspaceGroups.some(g => g.get_effect(effectName));
     let clickBlur = false;
     let badFrames = 0;
     const refreshRates = new Set();
@@ -259,23 +290,16 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
 
         tracker.emit('begin', Main.layoutManager.primaryIndex);
         const monitors = controller._switchData.monitors;
-        for (const monitor of monitors) {
-            const viewport = monitor._container.get_parent();
-            const {width, height} = Main.layoutManager.monitors[monitor.index];
-            const coversMonitor = viewport.width === width && viewport.height === height;
-            expect(viewport.get_parent() === monitor && viewport.clip_to_allocation && coversMonitor,
-                'Expected the slide to be clipped to the monitor');
-        }
         let blurType;
         for (let step = 1; step <= 24; step++) {
             tracker.emit('update', step / 32);
             await wait(20);
             if (!blurType && monitors.every(hasBlur))
-                blurType = monitors[0]._container.get_parent().get_effect(effectName).constructor;
+                blurType = monitors[0]._workspaceGroups.find(g => g.get_effect(effectName)).get_effect(effectName).constructor;
         }
         expect(blurType, 'A moving swipe did not blur each participating monitor');
-        expect(monitors.every(m => m._workspaceGroups.every(g => g.get_effect(effectName) === null)),
-            'A workspace was captured separately from its monitor');
+        expect(monitors.every(m => m._workspaceGroups.filter(g => g.get_effect(effectName)).length <= 2),
+            'The slide allocated effects for offscreen workspaces');
         await wait(250);
         expect(!monitors.some(hasBlur), 'A stationary swipe stayed blurred');
         tracker.emit('end', 120, 0);
@@ -287,7 +311,7 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         if (monitors.length > 1)
             expect(refreshRates.has(60), 'The 60 Hz monitor did not paint a frame');
         expect(badFrames === 0, `Highlight disagreed with selection in ${badFrames} painted frames`);
-        await checkGameReveal(controller, buttons, {wait, expect});
+        await checkFullscreenScroll(controller, buttons, {wait, expect});
     } finally {
         global.stage.disconnect(frameId);
         preferences.set_boolean('enable-animations', false);

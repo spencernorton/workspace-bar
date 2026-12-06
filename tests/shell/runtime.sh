@@ -5,7 +5,15 @@ candidate=$(realpath "$1")
 mode=${2:-user}
 test_sources=$(cd "$(dirname "$0")" && pwd)
 runtime_root=$(mktemp -d)
-trap 'rm -rf "$runtime_root"' EXIT
+cleanup() {
+    # A session helper can finish an XDG write just after its bus closes.
+    for _ in 1 2 3; do
+        rm -rf -- "$runtime_root" 2>/dev/null && return
+        sleep 0.1
+    done
+    rm -rf -- "$runtime_root"
+}
+trap cleanup EXIT
 extensions="$runtime_root/data/gnome-shell/extensions"
 mkdir -p "$extensions/candidate" "$runtime_root/config" "$runtime_root/cache" "$runtime_root/state" "$runtime_root/Desktop"
 mkdir -m 0700 "$runtime_root/run"

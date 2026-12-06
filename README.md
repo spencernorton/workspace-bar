@@ -28,7 +28,7 @@ Actual GNOME workspaces and invented notes in an isolated session. [Recording so
 
 **Rename from the top bar.** Right-click the bar, or press the Menu key on a focused button, for the list of workspaces; the pencil next to one renames it. The name is written to GNOME's own setting, so anything else that shows workspace names sees it too.
 
-**Motion blur follows the slide.** Windows and wallpaper leave a short trail behind them as they move. It clears when the slide settles or you hold a swipe still. If the GPU falls behind, the current switch finishes with the regular slide. Turning off GNOME animations also turns off the blur.
+**Motion blur follows the slide.** Windows and wallpaper travel together, leaving a directional trail as they pick up speed. Games and video use the same scroll. During the fastest movement the compositor reuses filtered workspace frames between content updates. Slowing or holding a swipe brings the desktop back into focus. The switcher prepares two reusable pairs of render targets per participating monitor while idle. Their color textures use about 79 MiB on a 4K monitor. They clear after use and release on display changes, memory pressure, or when animations turn off.
 
 **The active workspace follows your accent colour.** The selected name stays sharp and updates as soon as GNOME switches workspaces. It is a dark pill in the accent colour, with its name lightened until it has at least 7:1 contrast as drawn: the margin covers the way antialiasing softens text.
 
