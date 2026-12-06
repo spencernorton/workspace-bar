@@ -1,6 +1,105 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+// Paint one white pixel against black with the effect used by a real swipe.
+// Point sampling would split it into separate, disconnected copies.
+async function checkTrailPixels(Effect, {wait, expect}) {
+    const card = new St.Widget({
+        x: 100, y: 120, width: 64, height: 16, style: 'background-color: black;',
+    });
+    card.add_child(new St.Widget({x: 32, width: 1, height: 16, style: 'background-color: white;'}));
+    Main.uiGroup.add_child(card);
+    try {
+        const effect = new Effect();
+        card.add_effect(effect);
+        await wait(30);
+        for (const direction of [-1, 1, 0]) {
+            effect.setTrail(direction * 9, 0);
+            const [x, y] = card.get_transformed_position();
+            const rect = new Mtk.Rectangle({x: Math.round(x) + 16, y: Math.round(y) + 8, width: 32, height: 1});
+            const content = global.stage.paint_to_content(rect, 1, null, Clutter.PaintFlag.NO_CURSORS);
+            const stream = Gio.MemoryOutputStream.new_resizable();
+            const pixbuf = await Shell.Screenshot.composite_to_stream(
+                content.get_texture(), 0, 0, 32, 1, 1, null, 0, 0, 1, stream);
+            stream.close(null);
+            const pixels = pixbuf.get_pixels();
+            const samples = Array.from({length: 32}, (_, x) => pixels[x * pixbuf.get_n_channels()]);
+            const lit = samples.map((v, x) => v > 1 ? x : -1).filter(x => x >= 0);
+            if (direction === 0) {
+                expect(lit.length === 1 && lit[0] === 16, 'A stationary line was blurred');
+                continue;
+            }
+            expect(lit.length >= 4 && lit.at(-1) - lit[0] + 1 === lit.length,
+                `Unexpected trail at ${direction} (${lit.join(', ')})`);
+            expect((direction < 0 ? lit[0] : lit.at(-1)) === 16,
+                'The trail extended ahead of the moving line');
+        }
+    } finally {
+        card.destroy();
+    }
+}
+
+async function checkInterruptedScenes(controller, buttons, {wait, expect}) {
+    const {LEFT, RIGHT} = Meta.MotionDirection;
+    // Keep the active workspace in every synthetic scene. Shell uses it to
+    // initialize each real monitor group before the animation starts.
+    buttons[1].emit('clicked', 1);
+    await wait(450);
+    const prototype = Object.getPrototypeOf(controller);
+    const original = prototype.animateSwitch;
+    const animate = (from, to, direction) => controller.animateSwitch(from, to, direction, () => {});
+    try {
+        for (const scenario of ['duplicate cancel', 'flipped', 'redirected', 'expired']) {
+            animate(0, 1, RIGHT);
+            const positions = new Map();
+            const fullDuration = controller._switchData.monitors[0].get_transition('progress').get_duration();
+            for (const monitor of controller._switchData.monitors) {
+                const [a, b] = monitor.getSnapPoints();
+                monitor.progress = a + (b - a) / 4;
+                positions.set(monitor.index, monitor.progress);
+            }
+            controller.cancelSwitchAnimation();
+            controller.cancelSwitchAnimation();
+            if (scenario === 'expired') {
+                await new Promise(resolve => {
+                    const id = global.stage.connect('after-paint', () => {
+                        global.stage.disconnect(id);
+                        resolve();
+                    });
+                    global.stage.queue_redraw();
+                });
+            }
+            if (scenario === 'redirected') {
+                prototype.animateSwitch = function (from, _to, _direction, complete) {
+                    return original.call(this, from, 2, RIGHT, complete);
+                };
+            }
+            animate(1, 0, scenario === 'flipped' ? RIGHT : LEFT);
+            for (const monitor of controller._switchData.monitors) {
+                const expected = scenario === 'duplicate cancel' ? positions.get(monitor.index)
+                    : monitor.getWorkspaceProgress(global.workspace_manager.get_active_workspace());
+                expect(Math.abs(monitor.progress - expected) < 0.002,
+                    `Incorrect start for ${scenario} on monitor ${monitor.index}`);
+                const expectedDuration = scenario === 'duplicate cancel' ? fullDuration / 2 : fullDuration;
+                expect(Math.abs(monitor.get_transition('progress').get_duration() - expectedDuration) <= 2,
+                    `Incorrect duration for ${scenario} on monitor ${monitor.index}`);
+            }
+            prototype.animateSwitch = original;
+            controller.cancelSwitchAnimation();
+            await wait(50);
+        }
+    } finally {
+        prototype.animateSwitch = original;
+        controller.cancelSwitchAnimation();
+        buttons[0].emit('clicked', 1);
+        await wait(450);
+    }
+}
 
 // Exercise real monitor groups, including the signal handlers bound by the
 // swipe tracker before the extension was enabled.
@@ -44,6 +143,33 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         expect(!controller._switchData, 'The last rapid switch did not settle');
         expect(clickBlur, 'No painted click transition showed motion blur');
 
+        // Shell destroys the old monitor groups on interruption. The new
+        // groups should start where each monitor last showed workspace zero.
+        const workspaceX = group => group._container.x +
+            group._workspaceGroups.find(w => w.workspace.index() === 0).x;
+        buttons[1].emit('clicked', 1);
+        const outgoing = controller._switchData;
+        const primary = outgoing.monitors.find(g => g.index === Main.layoutManager.primaryIndex);
+        for (let i = 0; i < 30 && Math.abs(workspaceX(primary)) < 16; i++)
+            await wait(5);
+        const positions = new Map(outgoing.monitors.map(g => [g.index, workspaceX(g)]));
+        expect(Math.abs(positions.get(primary.index)) >= 16, 'The outbound slide did not move');
+        buttons[0].emit('clicked', 1);
+        const returning = controller._switchData;
+        expect(returning && returning !== outgoing, 'A reversal did not create a return slide');
+        for (const group of returning.monitors)
+            expect(Math.abs(workspaceX(group) - positions.get(group.index)) <= 1,
+                'Reversing jumped to the far end of the slide');
+        await wait(450);
+        expect(!controller._switchData && highlightMatches(), 'The reverse switch did not settle');
+        await checkInterruptedScenes(controller, buttons, {wait, expect});
+
+        const active = manager.get_active_workspace();
+        manager.reorder_workspace(active, 1);
+        expect(manager.get_active_workspace_index() === 1 && highlightMatches(),
+            'Reordering the active workspace left the wrong name selected');
+        manager.reorder_workspace(active, 0);
+
         tracker.emit('begin', Main.layoutManager.primaryIndex);
         const monitors = controller._switchData.monitors;
         for (const monitor of monitors) {
@@ -53,13 +179,14 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
             expect(viewport.get_parent() === monitor && viewport.clip_to_allocation && coversMonitor,
                 'Expected the slide to be clipped to the monitor');
         }
-        let blurred = false;
+        let blurType;
         for (let step = 1; step <= 24; step++) {
             tracker.emit('update', step / 32);
             await wait(20);
-            blurred ||= monitors.every(hasBlur);
+            if (!blurType && monitors.every(hasBlur))
+                blurType = monitors[0]._container.get_parent().get_effect(effectName).constructor;
         }
-        expect(blurred, 'A moving swipe did not blur each participating monitor');
+        expect(blurType, 'A moving swipe did not blur each participating monitor');
         expect(monitors.every(m => m._workspaceGroups.every(g => g.get_effect(effectName) === null)),
             'A workspace was captured separately from its monitor');
         await wait(250);
@@ -68,6 +195,7 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         await wait(400);
         expect(!controller._switchData && manager.get_active_workspace_index() === 0,
             'A cancelled swipe changed the active workspace');
+        await checkTrailPixels(blurType, {wait, expect});
         expect(refreshRates.has(144), 'The 144 Hz monitor did not paint a frame');
         if (monitors.length > 1)
             expect(refreshRates.has(60), 'The 60 Hz monitor did not paint a frame');

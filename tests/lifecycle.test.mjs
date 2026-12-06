@@ -69,8 +69,9 @@ class Actor extends Emitter {
         child.parent = this;
     }
     remove_child(child) { this.children = this.children.filter(c => c !== child); child.parent = null; }
-    add_effect_with_name(_name, effect) { this.effect = effect; }
-    remove_effect(effect) { assert.equal(this.effect, effect); this.effect = null; }
+    add_effect_with_name(_name, effect) { this.effect = effect; effect.vfunc_set_actor(this); }
+    remove_effect(effect) { assert.equal(this.effect, effect); effect.vfunc_set_actor(null); this.effect = null; }
+    get_resource_scale() { return this.resourceScale ?? 1; }
     get_children() { return [...this.children]; }
     get_n_children() { return this.children.length; }
     [Symbol.iterator]() { return this.get_children()[Symbol.iterator](); }
@@ -308,9 +309,8 @@ const origFinishSwitch = function () {
 const wm = {
     scrolled: [],
     handleWorkspaceScroll(event) { this.scrolled.push(event); return 'scroll handled'; },
-    _workspaceAnimation: {
-        _swipeTracker: {enabled: true},
-        _switchData: null,
+    _workspaceAnimation: Object.assign(Object.create({
+        cancelSwitchAnimation() { this._finishWorkspaceSwitch(this._switchData); },
         animateSwitch: origAnimateSwitch,
         _switchWorkspaceBegin: origSwitchBegin,
         _finishWorkspaceSwitch: origFinishSwitch,
@@ -339,7 +339,7 @@ const wm = {
             monitorGroup.add_child(new Actor()); // Shell's sticky windows sit above the slide.
             this._switchData = {monitors: [monitorGroup], inProgress: false};
         },
-    },
+    }), {_swipeTracker: {enabled: true}, _switchData: null}),
 };
 const origPrepareSwitch = wm._workspaceAnimation._prepareWorkspaceSwitch;
 const layoutManager = {primaryIndex: 0, monitors: [{width: 1920, height: 1080}]};
@@ -356,6 +356,8 @@ class GLSLEffect {
     constructor() { this._init(); }
     _init() { this.uploads = []; this.repaints = 0; }
     get_uniform_location() { return 0; }
+    vfunc_set_actor(actor) { this.actor = actor; }
+    get_actor() { return this.actor; }
     set_uniform_float(_location, _size, values) { this.uploads.push(values); }
     queue_repaint() { this.repaints++; }
 }
@@ -627,8 +629,8 @@ test('a 240 Hz display holds a 60 Hz swipe between samples, reverses and goes id
             paint(frame);
         paint(4, -16);
         const effect = viewport.effect;
-        const expectedOffset = (8 * -16 / 16.668) / viewport.width / 11;
-        assert.deepEqual(effect.uploads, [[expectedOffset, 0]]);
+        const expectedReach = 8 * 16 / 16.668;
+        assert.deepEqual(effect.uploads, [[-1 / viewport.width, 0, expectedReach]]);
         for (let frame = 5; frame < 12; frame++) {
             paint(frame, frame === 8 ? -32 : undefined);
             assert.equal(viewport.effect, effect);
@@ -636,8 +638,11 @@ test('a 240 Hz display holds a 60 Hz swipe between samples, reverses and goes id
         assert.equal(effect.uploads.length, 1);
         assert.equal(effect.repaints, 1);
         paint(12, -16);
-        assert.deepEqual(effect.uploads[1], [-expectedOffset, 0]);
-        for (let frame = 13; frame <= 24; frame++)
+        assert.deepEqual(effect.uploads[1], [1 / viewport.width, 0, expectedReach]);
+        for (let frame = 13; frame <= 19; frame++)
+            paint(frame);
+        assert.ok(effect.uploads.at(-1)[2] > 0 && effect.uploads.at(-1)[2] < expectedReach);
+        for (let frame = 20; frame <= 24; frame++)
             paint(frame);
         assert.equal(viewport.effect, null);
         assert.equal(monitor.timeline.is_playing(), false);
@@ -686,6 +691,41 @@ test('a late GPU submission sheds blur for one switch and closes each fence', t 
     assert.ok(paint(second, -30));
     controller._finishWorkspaceSwitch(controller._switchData);
     assert.deepEqual(closed, [10, 11, 12, 13]);
+});
+
+test('a ready fence reveals a held trail and a flick after a pause uses the input interval', t => {
+    const {GLib} = globalThis.__stubs;
+    let now = 0;
+    t.mock.method(GLib, 'get_monotonic_time', () => now);
+    t.mock.method(gpuContext, 'get_latest_sync_fd', () => 12);
+    t.mock.method(GLib, 'poll', fence => { fence.revents = GLib.IOCondition.IN; return 1; });
+    const controller = wm._workspaceAnimation;
+    controller._switchWorkspaceBegin({}, 0);
+    const monitor = controller._switchData.monitors[0];
+    const paint = (time, position) => {
+        now = time;
+        if (position !== undefined) {
+            monitor._container.x = position;
+            monitor.emit('notify::progress');
+        }
+        if (monitor.timeline.is_playing())
+            monitor.timeline.emit('new-frame');
+        return monitor._container.parent.effect;
+    };
+    try {
+        paint(0, 0);
+        assert.ok(!paint(4167, -4));
+        assert.ok(paint(8334)); // The GPU became ready between input events.
+        paint(16668, -12);
+        assert.equal(paint(62000), null);
+        assert.ok(paint(516668, -8).uploads.at(-1)[0] > 0); // First movement after the hold.
+        paint(520835, -6);
+        assert.equal(paint(600000), null);
+        assert.equal(paint(1000000, -4), null); // A two-pixel nudge after a pause stays sharp.
+        assert.ok(paint(1016668, -20).uploads.at(-1)[0] < 0);
+    } finally {
+        controller._finishWorkspaceSwitch(controller._switchData);
+    }
 });
 
 test('disable restores Activities and leaves no handler or actor behind', () => {
@@ -770,4 +810,39 @@ test('disabling mid-gesture releases the GPU fence and restores the original sta
     assert.ok(!monitor._container.destroyed);
     wm._workspaceAnimation._finishWorkspaceSwitch(wm._workspaceAnimation._switchData);
     assert.deepEqual(closed, [20]);
+});
+
+test('a later prototype hook is called while enabled and remains visible after disable', t => {
+    const controller = wm._workspaceAnimation;
+    extension.enable();
+    let calls = 0;
+    t.mock.method(Object.getPrototypeOf(controller), '_prepareWorkspaceSwitch', function (...args) {
+        calls++;
+        return origPrepareSwitch.apply(this, args);
+    });
+    controller.animateSwitch(0, 1, 0);
+    extension.disable();
+    assert.equal(Object.hasOwn(controller, '_prepareWorkspaceSwitch'), false);
+    controller.animateSwitch(1, 0, 0);
+    assert.equal(calls, 2);
+});
+
+test('external bar destruction restores the scene even when closing its fence fails', t => {
+    const controller = wm._workspaceAnimation;
+    t.mock.method(gpuContext, 'get_latest_sync_fd', () => 21);
+    const close = t.mock.method(globalThis.__stubs.GLib, 'close', () => { throw Error('close failed'); });
+    const warning = t.mock.method(console, 'warn', () => {});
+    extension.enable();
+    controller._switchWorkspaceBegin({}, 0);
+    const monitor = controller._switchData.monitors[0];
+    monitor.emit('notify::progress');
+    monitor.timeline.emit('new-frame');
+    bar().destroy();
+    assert.equal(panel.statusArea.activities.visible, true);
+    assert.equal(monitor._container.parent, monitor);
+    assert.equal(controller._prepareWorkspaceSwitch, origPrepareSwitch);
+    controller._finishWorkspaceSwitch(controller._switchData);
+    extension.disable();
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(warning.mock.callCount(), 1);
 });
