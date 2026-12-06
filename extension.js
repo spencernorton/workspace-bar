@@ -12,6 +12,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -34,6 +35,7 @@ const EMPTY_OPACITY = 166;
 
 // Keep GNOME's slide and give it a short acceleration before it eases to rest.
 const WORKSPACE_ANIMATION_DURATION = 340;
+const GAME_REVEAL_DURATION = 240;
 const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.30, y: 0});
 const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.40, y: 1});
 // A display can paint several frames between touchpad position updates.
@@ -362,6 +364,87 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
     });
 }
 
+// Check once per switch, including games on another workspace sharing the
+// same GPU. Steam and standalone Wine games may have no matching desktop file.
+function prefersReveal() {
+    const tracker = Shell.WindowTracker.get_default();
+    return global.get_window_actors().some(({meta_window: window}) => {
+        if (window.skip_taskbar || window.get_window_type() !== Meta.WindowType.NORMAL ||
+            window.is_override_redirect())
+            return false;
+        if (window.is_fullscreen())
+            return true;
+
+        const info = tracker.get_window_app(window)?.get_app_info();
+        if (info?.get_categories()?.split(';').includes('Game'))
+            return true;
+        if ([window.get_wm_class(), window.get_wm_class_instance()].some(name =>
+            name && (/^steam_app_\d+$/i.test(name) || (!info && /\.exe$/i.test(name)))))
+            return true;
+        // A hand-launched X11 renderer may lack both an app ID and a window
+        // class. Desktop surfaces and shell helpers must keep ordinary motion.
+        if (!info && window.get_client_type() === Meta.WindowClientType.X11) {
+            const monitor = Main.layoutManager.monitors[window.get_monitor()];
+            const rect = window.get_frame_rect();
+            return monitor && rect.width * rect.height >= monitor.width * monitor.height / 4;
+        }
+        return false;
+    });
+}
+
+// Reveal two live workspaces through complementary rectangular clips. Only
+// their common edge crosses the screen. Keep text on the moving surfaces
+// close to its final position and give the edge a narrow, soft shadow.
+function trackGameReveal(monitor, bar, tracks) {
+    const groups = monitor._workspaceGroups;
+    const [start, end] = monitor.getSnapPoints();
+    const {width, height} = Main.layoutManager.monitors[monitor.index];
+    const vertical = global.workspace_manager.layout_rows === -1;
+    const axis = vertical ? 'y' : 'x';
+    const translation = vertical ? 'translation_y' : 'translation_x';
+    const direction = Math.sign(groups[1][axis] - groups[0][axis]);
+    const length = vertical ? height : width;
+    const travel = Math.min(64, length * 0.06);
+    const edge = new St.Widget({
+        style_class: vertical ? 'workspace-bar-reveal-vertical' : 'workspace-bar-reveal-horizontal',
+        width: vertical ? width : 24,
+        height: vertical ? 24 : height,
+        reactive: false,
+    });
+    monitor.insert_child_above(edge, monitor._container);
+
+    function update() {
+        const fraction = Math.max(0, Math.min(1, (monitor.progress - start) / (end - start)));
+        const split = Math.round(length * (direction > 0 ? 1 - fraction : fraction));
+        for (let i = 0; i < 2; i++) {
+            const group = groups[i];
+            const leading = direction > 0 ? i === 0 : i === 1;
+            const offset = Math.round((i - fraction) * direction * travel);
+            const from = (leading ? 0 : split) - offset;
+            const span = leading ? split : length - split;
+            group[translation] = offset - (monitor._container[axis] + group[axis]);
+            if (vertical)
+                group.set_clip(0, from, width, span);
+            else
+                group.set_clip(from, 0, span, height);
+        }
+        edge[translation] = split;
+        edge.opacity = Math.round(255 * Math.min(1, fraction * 8, (1 - fraction) * 8));
+    }
+
+    update();
+    monitor.connectObject('notify::progress', update,
+        'destroy', () => tracks.delete(monitor), bar);
+    tracks.set(monitor, () => {
+        monitor.disconnectObject(bar);
+        for (const group of groups) {
+            group[translation] = 0;
+            group.remove_clip();
+        }
+        edge.destroy();
+    });
+}
+
 // The Shell owns the controller instance. Extensions can also change the
 // methods on its prototype while this instance is in use.
 function wrapMethod(controller, name, wrap) {
@@ -388,18 +471,22 @@ function wrapMethod(controller, name, wrap) {
     };
 }
 
-function retimeSlide(monitors, saved) {
-    // Another extension can redirect a switch, or change the layout. Only
-    // reuse positions when the scene Shell actually built has the same two
-    // workspaces on the same sides of every participating monitor.
-    const resume = saved && monitors.every(monitor => {
+// A peer can redirect a switch or change the layout. Check the native scene
+// before carrying over its progress or its visual treatment.
+function matchesInterruption(monitors, saved) {
+    return saved && monitors.every(monitor => {
         const groups = monitor._workspaceGroups;
         return groups?.length === 2 && saved.fractions.has(monitor.index) &&
             groups[0].workspace === saved.first && groups[1].workspace === saved.second &&
             Math.sign(groups[1].x - groups[0].x) === saved.dx &&
             Math.sign(groups[1].y - groups[0].y) === saved.dy;
     });
-    let duration = WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor;
+}
+
+function retimeSlide(monitors, saved, reveal) {
+    const resume = matchesInterruption(monitors, saved);
+    const baseDuration = reveal ? GAME_REVEAL_DURATION : WORKSPACE_ANIMATION_DURATION;
+    let duration = baseDuration * St.Settings.get().slow_down_factor;
     if (resume) {
         const primary = monitors.find(m => m.index === Main.layoutManager.primaryIndex);
         const transition = primary?.get_transition('progress');
@@ -412,10 +499,17 @@ function retimeSlide(monitors, saved) {
             }
         }
     }
+    const shareClock = reveal && monitors.length > 1 &&
+        monitors.every(m => m.get_transition('progress')?.get_actor() === m);
     for (const monitor of monitors) {
         const transition = monitor.get_transition('progress');
         if (!transition)
             continue;
+        // A fullscreen game can leave one output's clock idle. Use the
+        // stage's fastest view for timing and keep each monitor as the
+        // transition's animatable target.
+        if (shareClock)
+            transition.set_actor(global.stage);
         if (resume) {
             const [a, b] = monitor.getSnapPoints();
             const position = a + (b - a) * saved.fractions.get(monitor.index);
@@ -436,6 +530,9 @@ function installWorkspaceAnimationHook(bar) {
 
     const tracks = new Map();
     let budget = null;
+    let reveal = false;
+    let game = false;
+    let inAnimateSwitch = false;
     let interrupted = null;
     let paintId = 0;
     function clearInterrupted() {
@@ -460,7 +557,28 @@ function installWorkspaceAnimationHook(bar) {
         if (primary >= 0 && primary < monitors.length - 1)
             monitors.push(monitors.splice(primary, 1)[0]);
 
-        if (monitors.length && St.Settings.get().enable_animations) {
+        reveal = false;
+        game = false;
+        if (!monitors.length || !St.Settings.get().enable_animations)
+            return result;
+
+        game = matchesInterruption(monitors, interrupted)
+            ? interrupted.game : prefersReveal();
+        if (game) {
+            // Direct touchpad gestures keep Shell's one-to-one slide. Avoid
+            // capturing any monitor or starting a blur timeline in either case.
+            const axis = global.workspace_manager.layout_rows === -1 ? 'y' : 'x';
+            if (inAnimateSwitch && monitors.every(m => {
+                const groups = m._workspaceGroups;
+                return m._container.get_parent() === m && groups?.length === 2 &&
+                    groups[0][axis] !== groups[1][axis] &&
+                    groups.every(g => !g['has-clip'] && !g.translation_x && !g.translation_y);
+            })) {
+                reveal = true;
+                for (const monitor of monitors)
+                    trackGameReveal(monitor, bar, tracks);
+            }
+        } else {
             budget = createBlurBudget();
             monitors[0].connectObject('destroy', budget.closeFence, bar);
             for (const monitor of monitors)
@@ -491,6 +609,7 @@ function installWorkspaceAnimationHook(bar) {
             interrupted = {
                 first: first.workspace, second: second.workspace, fractions,
                 dx: Math.sign(second.x - first.x), dy: Math.sign(second.y - first.y),
+                game,
             };
             paintId = global.stage.connect('after-paint', clearInterrupted);
         }
@@ -499,12 +618,19 @@ function installWorkspaceAnimationHook(bar) {
 
     const undoAnimate = wrapMethod(controller, 'animateSwitch', animate => function (...args) {
         const saved = interrupted;
-        clearInterrupted();
-        const result = animate.apply(this, args);
-        // A synchronous switch has already destroyed the monitor groups.
-        if (this._switchData)
-            retimeSlide(this._switchData.monitors, saved);
-        return result;
+        const previous = inAnimateSwitch;
+        inAnimateSwitch = true;
+        try {
+            const result = animate.apply(this, args);
+            // A synchronous switch has already destroyed the monitor groups.
+            if (this._switchData)
+                retimeSlide(this._switchData.monitors, interrupted === saved ? saved : null, reveal);
+            return result;
+        } finally {
+            inAnimateSwitch = previous;
+            if (interrupted === saved)
+                clearInterrupted();
+        }
     });
 
     return () => {

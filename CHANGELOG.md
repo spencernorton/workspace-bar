@@ -4,6 +4,8 @@ All notable changes to Workspace Bar are documented here.
 
 ## Unreleased
 
+- Games, fullscreen windows and large unidentified X11 windows use a short directional reveal. Game text stays close to its final position, the monitors move together, and touchpad gestures keep their native travel.
+
 - Reversing a workspace switch picks up from its visible position on each monitor. The slide accelerates from rest and spends less time on the last few pixels.
 - Thin lines and text leave a continuous directional trail that tapers when a swipe pauses. Workspace transition backgrounds from other extensions work in either enable order.
 - Workspace switches composite the visible slide once per monitor and sample only the length of its motion trail, reducing rendering work with live video and translucent windows.

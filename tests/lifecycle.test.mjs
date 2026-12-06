@@ -275,6 +275,7 @@ const manager = new WorkspaceManager();
 manager.setWorkspaces([[window()], [window(), window()], [window({skip_taskbar: true})], []]);
 const display = new Emitter();
 globalThis.global = {stage, display, workspace_manager: manager, workspaceManager: manager, get_current_time: () => 1234};
+global.get_window_actors = () => [];
 
 const panel = new Actor();
 panel._leftBox = new Actor();
@@ -389,8 +390,12 @@ globalThis.__stubs = {
     Gio: {Settings},
     GObject: {registerClass: (klass, maybeKlass) => maybeKlass ?? klass, signals: Symbol('signals'), BindingFlags: {DEFAULT: 0}},
     Graphene: {Point: class { constructor(params = {}) { Object.assign(this, params); } }},
-    Meta: {MotionDirection: {UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3, UP_LEFT: 4, UP_RIGHT: 5, DOWN_LEFT: 6, DOWN_RIGHT: 7}},
-    Shell: {Stack: Actor, GLSLEffect},
+    Meta: {
+        MotionDirection: {UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3, UP_LEFT: 4, UP_RIGHT: 5, DOWN_LEFT: 6, DOWN_RIGHT: 7},
+        WindowType: {NORMAL: 0, DESKTOP: 1},
+        WindowClientType: {WAYLAND: 0, X11: 1},
+    },
+    Shell: {Stack: Actor, GLSLEffect, WindowTracker: {get_default: () => ({get_window_app: () => null})}},
     St: {
         Settings: {get: () => ({enable_animations: true, slow_down_factor: 1})},
         Bin: Actor, BoxLayout: Actor, Button, Entry, Label, ScrollView: Actor, Widget: Actor,
@@ -845,4 +850,50 @@ test('external bar destruction restores the scene even when closing its fence fa
     extension.disable();
     assert.equal(close.mock.callCount(), 1);
     assert.equal(warning.mock.callCount(), 1);
+});
+
+test('games on any workspace avoid blur capture, including for direct gestures', t => {
+    const controller = wm._workspaceAnimation;
+    const window = {
+        skip_taskbar: false,
+        is_fullscreen: () => false,
+        get_window_type: () => globalThis.__stubs.Meta.WindowType.NORMAL,
+        get_client_type: () => globalThis.__stubs.Meta.WindowClientType.X11,
+        is_override_redirect: () => false,
+        get_monitor: () => 0,
+        get_frame_rect: () => ({width: 640, height: 480}),
+        get_wm_class: () => null,
+        get_wm_class_instance: () => null,
+    };
+    let info;
+    let surface;
+    t.mock.method(global, 'get_window_actors', () => [{meta_window: surface}]);
+    t.mock.method(globalThis.__stubs.Shell.WindowTracker, 'get_default', () => ({
+        get_window_app: () => ({get_app_info: () => info}),
+    }));
+    extension.enable();
+    try {
+        for (const [changes, categories, light] of [
+            [{}, 'Graphics;Game;', true],
+            [{is_fullscreen: () => true}, 'Video;', true],
+            [{get_wm_class: () => 'steam_app_123'}, null, true],
+            [{get_wm_class_instance: () => 'render.EXE'}, null, true],
+            [{get_frame_rect: () => ({width: 1280, height: 720})}, null, true],
+            [{get_window_type: () => globalThis.__stubs.Meta.WindowType.DESKTOP, is_fullscreen: () => true}, null, false],
+            [{get_client_type: () => globalThis.__stubs.Meta.WindowClientType.WAYLAND,
+                get_frame_rect: () => ({width: 1920, height: 1080})}, null, false],
+            [{}, null, false],
+            [{get_wm_class: () => 'editor.exe'}, 'Office;', false],
+            [{skip_taskbar: true}, 'Game;', false],
+        ]) {
+            surface = {...window, ...changes};
+            info = categories && {get_categories: () => categories};
+            controller._switchWorkspaceBegin({}, 0);
+            const monitor = controller._switchData.monitors[0];
+            assert.equal(monitor._container.parent === monitor, light);
+            controller._finishWorkspaceSwitch(controller._switchData);
+        }
+    } finally {
+        extension.disable();
+    }
 });

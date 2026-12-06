@@ -101,6 +101,93 @@ async function checkInterruptedScenes(controller, buttons, {wait, expect}) {
     }
 }
 
+// Keep a real fullscreen client on workspace zero. Paint two solid cards in
+// the temporary GNOME groups to catch holes, overlaps and a hard shadow edge.
+async function checkGameReveal(controller, buttons, {wait, expect}) {
+    const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.NONE});
+    launcher.setenv('WAYLAND_DISPLAY', 'workspace-bar-test', true);
+    launcher.setenv('GDK_BACKEND', 'wayland', true);
+    launcher.setenv('GTK_A11Y', 'none', true);
+    const script = Gio.File.new_for_uri(import.meta.url).get_parent().get_child('game-client.js');
+    const client = launcher.spawnv(['gjs', '-m', script.get_path()]);
+    try {
+        const fullscreen = () => global.get_window_actors().some(({meta_window: w}) =>
+            w.get_pid() === Number(client.get_identifier()) && w.is_fullscreen() &&
+            w.get_compositor_private()?.mapped);
+        for (let i = 0; i < 100 && !fullscreen(); i++)
+            await wait(50);
+        expect(fullscreen(), 'The fullscreen client did not map');
+        // Let the initial map animation finish before exercising a running client.
+        await wait(350);
+        buttons[1].emit('clicked', 1);
+        const monitors = controller._switchData.monitors;
+        const positions = new Map();
+        for (const monitor of monitors) {
+            expect(monitor._container.get_parent() === monitor, 'The game scene used a blur viewport');
+            const transition = monitor.get_transition('progress');
+            if (monitors.length > 1) {
+                expect(transition.get_actor() === global.stage && transition.get_animatable() === monitor,
+                    'The game views did not share a clock with independent targets');
+            }
+            transition.pause();
+            const [a, b] = monitor.getSnapPoints();
+            monitor.progress = (a + b) / 2;
+            const {width, height} = Main.layoutManager.monitors[monitor.index];
+            for (const [i, group] of monitor._workspaceGroups.entries()) {
+                group.add_child(new St.Widget({
+                    width, height, style: `background-color: ${i ? 'blue' : 'red'};`,
+                }));
+            }
+            const first = monitor._workspaceGroups[0];
+            const position = first.x + first.translation_x + monitor._container.x;
+            expect(Math.abs(position) <= 32, 'Game content moved too far at the midpoint');
+            positions.set(monitor.index, position);
+        }
+        await wait(60);
+        for (const monitor of monitors) {
+            const {x, y, width, height} = Main.layoutManager.monitors[monitor.index];
+            const rect = new Mtk.Rectangle({x, y: y + Math.floor(height / 2), width, height: 1});
+            const texture = global.stage.paint_to_content(rect, 1, null, Clutter.PaintFlag.NO_CURSORS).get_texture();
+            const stream = Gio.MemoryOutputStream.new_resizable();
+            const pixbuf = await Shell.Screenshot.composite_to_stream(texture, 0, 0, width, 1, 1, null, 0, 0, 1, stream);
+            stream.close(null);
+            const pixels = pixbuf.get_pixels();
+            const stride = pixbuf.get_n_channels();
+            const split = Math.round(width / 2);
+            for (let col = 0; col < width; col++) {
+                const offset = col * stride;
+                const channel = col < split ? 0 : 2;
+                expect(pixels[offset + channel] > 150 && pixels[offset + 2 - channel] < 40,
+                    `Unexpected reveal pixel on monitor ${monitor.index} at ${col}`);
+            }
+            expect(pixels[(split + 30) * stride + 2] > pixels[(split + 1) * stride + 2] + 10,
+                'The reveal edge did not feather into the destination');
+        }
+        buttons[0].emit('clicked', 1);
+        for (const monitor of controller._switchData.monitors) {
+            const group = monitor._workspaceGroups[0];
+            const position = group.x + group.translation_x + monitor._container.x;
+            expect(Math.abs(position - positions.get(monitor.index)) <= 1, 'The game reveal jumped on reversal');
+        }
+        await wait(350);
+        const tracker = controller._swipeTracker;
+        tracker.emit('begin', Main.layoutManager.primaryIndex);
+        tracker.emit('update', 0.25);
+        for (const monitor of controller._switchData.monitors) {
+            expect(monitor._container.get_parent() === monitor &&
+                monitor._workspaceGroups.every(g => !g.translation_x && !g['has-clip']),
+            'A game gesture changed the native slide');
+        }
+        tracker.emit('end', 120, 0);
+        for (let i = 0; i < 40 && controller._switchData; i++)
+            await wait(25);
+        expect(!controller._switchData, 'The game gesture did not finish before closing the client');
+    } finally {
+        client.force_exit();
+        client.wait(null);
+    }
+}
+
 // Exercise real monitor groups, including the signal handlers bound by the
 // swipe tracker before the extension was enabled.
 async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
@@ -200,6 +287,7 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         if (monitors.length > 1)
             expect(refreshRates.has(60), 'The 60 Hz monitor did not paint a frame');
         expect(badFrames === 0, `Highlight disagreed with selection in ${badFrames} painted frames`);
+        await checkGameReveal(controller, buttons, {wait, expect});
     } finally {
         global.stage.disconnect(frameId);
         preferences.set_boolean('enable-animations', false);

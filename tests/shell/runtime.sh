@@ -7,7 +7,7 @@ test_sources=$(cd "$(dirname "$0")" && pwd)
 runtime_root=$(mktemp -d)
 trap 'rm -rf "$runtime_root"' EXIT
 extensions="$runtime_root/data/gnome-shell/extensions"
-mkdir -p "$extensions/candidate" "$runtime_root/config" "$runtime_root/cache" "$runtime_root/state"
+mkdir -p "$extensions/candidate" "$runtime_root/config" "$runtime_root/cache" "$runtime_root/state" "$runtime_root/Desktop"
 mkdir -m 0700 "$runtime_root/run"
 if [ -d "$candidate" ]; then
     cp -r "$candidate/." "$extensions/candidate/"
@@ -20,6 +20,7 @@ probe="$extensions/runtime-probe@extensions.test"
 mkdir -p "$probe"
 cp "$test_sources/runtime-probe.js" "$probe/extension.js"
 cp "$test_sources/exercise.js" "$probe/exercise.js"
+cp "$test_sources/game-client.js" "$probe/game-client.js"
 printf '%s\n' '{"uuid":"runtime-probe@extensions.test","name":"Runtime acceptance probe","description":"Disposable CI probe","shell-version":["50"],"session-modes":["user","unlock-dialog"]}' > "$probe/metadata.json"
 for role in trigger gate; do
     peer="$extensions/reload-$role@extensions.test"
@@ -50,7 +51,7 @@ env HOME="$runtime_root" XDG_CONFIG_HOME="$runtime_root/config" \
             monitors+=(--virtual-monitor 1024x768)
         fi
         # Let the test toggle enable-animations on a software renderer.
-        gnome-shell --mode="$RUNTIME_SHELL_MODE" --headless --force-animations --wayland "${monitors[@]}" > "$1" 2>&1 &
+        gnome-shell --mode="$RUNTIME_SHELL_MODE" --headless --force-animations --wayland --wayland-display=workspace-bar-test "${monitors[@]}" > "$1" 2>&1 &
         shell_pid=$!
         trap '\''kill "$shell_pid" 2>/dev/null || true; wait "$shell_pid" 2>/dev/null || true'\'' EXIT
         for _ in $(seq 90); do
