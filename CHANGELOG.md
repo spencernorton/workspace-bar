@@ -4,10 +4,12 @@ All notable changes to Workspace Bar are documented here.
 
 ## Unreleased
 
-- Workspace switches composite the visible slide once per monitor and use half as many texture reads for the directional blur, reducing rendering work with live video and translucent windows.
+- Reversing a workspace switch picks up from its visible position on each monitor. The slide accelerates from rest and spends less time on the last few pixels.
+- Thin lines and text leave a continuous directional trail that tapers when a swipe pauses. Workspace transition backgrounds from other extensions work in either enable order.
+- Workspace switches composite the visible slide once per monitor and sample only the length of its motion trail, reducing rendering work with live video and translucent windows.
 - If the GPU falls behind, the current switch finishes with the native slide. The next switch checks for available rendering time again.
 - Moving windows and wallpaper pick up a short directional blur as the desktop accelerates and sharpen as it settles. Pausing or reversing a swipe follows the movement of the desktop.
-- The top bar highlights the selected workspace immediately, including when skipping several workspaces or changing direction mid-switch.
+- The top bar highlights the selected workspace immediately, including when skipping workspaces, changing direction mid-switch, or reordering the active workspace in the overview.
 - On high-refresh displays the blur stays steady between touchpad updates. Constant-speed travel reuses the current shader settings on each monitor.
 
 ## 1.0.5 — 2026-11-27

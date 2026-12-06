@@ -97,11 +97,13 @@ export function accentPill({red, green, blue}) {
     return {background, foreground};
 }
 
-// Signed travel during an 8 ms exposure, in logical pixels. Cap the trail
-// on large monitors and skip subpixel blur as the desktop settles.
+// Nine pixels of travel span at most ten consecutive texture samples.
+export const MAX_TRAIL = 9;
+
+// Signed travel during an 8 ms exposure, in logical pixels.
 export function motionBlurDistance(delta, elapsedMs) {
     if (!(elapsedMs > 0))
         return 0;
     const distance = 8 * delta / elapsedMs;
-    return Math.abs(distance) < 0.75 ? 0 : Math.max(-28, Math.min(28, distance));
+    return Math.abs(distance) < 0.75 ? 0 : Math.max(-MAX_TRAIL, Math.min(MAX_TRAIL, distance));
 }

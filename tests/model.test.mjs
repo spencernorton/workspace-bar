@@ -169,10 +169,10 @@ test('the label is lightened no further than 7:1 as drawn needs', () => {
 
 test('motion trails follow the signed velocity across refresh rates and disappear at rest', () => {
     assert.equal(motionBlurDistance(25, 1000 / 60), motionBlurDistance(12.5, 1000 / 120));
-    assert.equal(motionBlurDistance(-25, 20), -10);
-    assert.equal(motionBlurDistance(25, 20), 10);
-    assert.equal(motionBlurDistance(500, 8), 28);
-    assert.equal(motionBlurDistance(-500, 8), -28);
+    assert.equal(motionBlurDistance(-20, 20), -8);
+    assert.equal(motionBlurDistance(20, 20), 8);
+    assert.equal(motionBlurDistance(500, 8), 9);
+    assert.equal(motionBlurDistance(-500, 8), -9);
     assert.equal(motionBlurDistance(1, 20), 0);
     assert.equal(motionBlurDistance(0, 16), 0);
     assert.equal(motionBlurDistance(10, 0), 0);

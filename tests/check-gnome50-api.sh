@@ -43,6 +43,9 @@ need(GObject.signal_lookup("clicked", St.Button) !== 0, "St.Button::clicked");
 need(GObject.signal_lookup("scroll-event", Clutter.Actor) !== 0, "Clutter.Actor::scroll-event");
 need(GObject.signal_lookup("button-press-event", Clutter.Actor) !== 0, "Clutter.Actor::button-press-event");
 need(typeof Clutter.Actor.prototype.insert_child_below === "function", "Clutter.Actor.insert_child_below");
+need(typeof Clutter.Actor.prototype.get_resource_scale === "function", "Clutter.Actor.get_resource_scale");
+need(typeof Clutter.Transition.prototype.set_from === "function", "Clutter.Transition.set_from");
+need(GObject.signal_lookup("workspaces-reordered", Meta.WorkspaceManager) !== 0, "Meta.WorkspaceManager::workspaces-reordered");
 need(typeof Cogl.Context.prototype.get_latest_sync_fd === "function", "Cogl.Context.get_latest_sync_fd");
 for (const name of ["activate", "list_windows"])
     need(typeof Meta.Workspace.prototype[name] === "function", `Meta.Workspace.${name}`);
@@ -80,6 +83,8 @@ need ui/popupMenu.js 'export const Ornament '
 need ui/windowManager.js 'handleWorkspaceScroll(event) {'
 need ui/workspaceAnimation.js 'animateSwitch(from, to, direction, onComplete) {'
 need ui/workspaceAnimation.js '_prepareWorkspaceSwitch(workspaceIndices) {'
+need ui/workspaceAnimation.js 'cancelSwitchAnimation() {'
+need ui/workspaceAnimation.js 'getSnapPoints() {'
 need ui/workspaceAnimation.js 'this.add_child(this._container)'
 need ui/workspaceAnimation.js 'this.add_child(stickyGroup)'
 need misc/animationUtils.js 'export function ensureActorVisibleInScrollView('

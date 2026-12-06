@@ -22,6 +22,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {
     accentPill,
     buildWorkspaceModel,
+    MAX_TRAIL,
     motionBlurDistance,
     workspaceAccessibleName,
 } from './model.js';
@@ -32,10 +33,11 @@ import {WorkspacesMenu} from './workspacesMenu.js';
 const EMPTY_OPACITY = 166;
 
 // Keep GNOME's slide and give it a short acceleration before it eases to rest.
-const WORKSPACE_ANIMATION_DURATION = 360;
-const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.28, y: 0.08});
-const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.20, y: 1.0});
+const WORKSPACE_ANIMATION_DURATION = 340;
+const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.30, y: 0});
+const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.40, y: 1});
 // A display can paint several frames between touchpad position updates.
+const SWIPE_HOLD_MS = 22;
 const SWIPE_IDLE_MS = 40;
 // Sample GPU completion at most once every 8 ms across all moving monitors.
 const GPU_SAMPLE_US = 8000;
@@ -118,6 +120,7 @@ class WorkspaceBar extends PanelMenu.Button {
         global.workspace_manager.connectObject(
             'notify::n-workspaces', () => this._rebuild(),
             'workspace-switched', () => this._sync(),
+            'workspaces-reordered', () => this._sync(),
             this);
         St.ThemeContext.get_for_stage(global.stage).connectObject(
             'changed', () => this._sync(), this);
@@ -181,34 +184,42 @@ const WorkspaceMotionBlur = GObject.registerClass(
 class WorkspaceMotionBlur extends Shell.GLSLEffect {
     _init() {
         super._init();
-        this._offset = this.get_uniform_location('sampleOffset');
+        this._exposure = this.get_uniform_location('exposure');
     }
 
     vfunc_build_pipeline() {
-        this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, 'uniform vec2 sampleOffset;', `
+        this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, 'uniform vec3 exposure;', `
             vec2 uv = cogl_tex_coord_in[0].st;
-            vec4 colour = vec4(0.0);
-            // Approximate each pair of exposure samples with one texture
-            // lookup at its weighted centre, retaining the pair's weight.
-            for (int pair = 0; pair < 6; pair++) {
-                float first = 2.0 * float(pair);
-                float firstWeight = 12.0 - first;
-                float pairWeight = 2.0 * firstWeight - 1.0;
-                float centre = first + (firstWeight - 1.0) / pairWeight;
-                vec2 tap = clamp(uv + centre * sampleOffset, 0.0, 1.0);
-                colour += pairWeight * texture2D(cogl_sampler0, tap);
+            // Adjacent texels keep a thin line continuous with either nearest
+            // or linear filtering. The fractional tail fades in its last tap.
+            float head = exposure.z + 1.0;
+            vec2 edge = 0.5 * abs(exposure.xy);
+            float total = head;
+            vec4 colour = head * texture2D(cogl_sampler0, uv);
+            for (int i = 1; i <= ${MAX_TRAIL}; i++) {
+                float weight = head - float(i);
+                if (weight <= 0.0)
+                    break;
+                vec2 tap = clamp(uv + float(i) * exposure.xy, edge, 1.0 - edge);
+                colour += weight * texture2D(cogl_sampler0, tap);
+                total += weight;
             }
-            cogl_color_out = cogl_color_in * colour / 78.0;
+            cogl_color_out = cogl_color_in * colour / total;
         `, true);
     }
 
     setTrail(x, y) {
-        if (x === this._lastX && y === this._lastY)
+        const viewport = this.get_actor();
+        const scale = viewport.get_resource_scale();
+        const stepX = Math.sign(x) / (viewport.width * scale);
+        const stepY = Math.sign(y) / (viewport.height * scale);
+        const reach = Math.min(MAX_TRAIL, (Math.abs(x) + Math.abs(y)) * scale);
+        if (stepX === this._stepX && stepY === this._stepY && reach === this._reach)
             return;
-        this._lastX = x;
-        this._lastY = y;
-        // The twelve sample positions span eleven intervals along the trail.
-        this.set_uniform_float(this._offset, 2, [x / 11, y / 11]);
+        this._stepX = stepX;
+        this._stepY = stepY;
+        this._reach = reach;
+        this.set_uniform_float(this._exposure, 3, [stepX, stepY, reach]);
         this.queue_repaint();
     }
 });
@@ -221,8 +232,15 @@ function createBlurBudget() {
 
     function closeFence() {
         if (fence.fd >= 0) {
-            GLib.close(fence.fd);
+            const fd = fence.fd;
             fence.fd = -1;
+            try {
+                GLib.close(fd);
+            } catch (error) {
+                ready = false;
+                nextCheck = Infinity;
+                console.warn(`Workspace Bar could not close its GPU fence: ${error.message}`);
+            }
         }
     }
 
@@ -253,7 +271,11 @@ function createBlurBudget() {
         return ready;
     }
 
-    return {allowsBlur, closeFence};
+    return {
+        allowsBlur,
+        closeFence,
+        get exhausted() { return !ready && nextCheck === Infinity; },
+    };
 }
 
 function trackMonitorMotion(monitor, bar, tracks, budget) {
@@ -274,6 +296,7 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
     let effect = null;
     let lastPosition = null;
     let lastMove = 0;
+    let moveInterval = 1000 / 60;
     let trail = 0;
 
     // Use the elapsed time between position changes. Repeated frames on a
@@ -283,26 +306,31 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
         const now = GLib.get_monotonic_time();
         const allowBlur = budget.allowsBlur(now);
         const elapsedMs = (now - lastMove) / 1000;
-        if (position === lastPosition) {
-            if (allowBlur && trail && settings.enable_animations && elapsedMs < SWIPE_IDLE_MS)
-                return;
-            timeline.stop();
-            if (!trail)
-                return;
-            trail = 0;
-        } else {
+        if (position !== lastPosition) {
+            if (lastPosition !== null && elapsedMs > 0 && elapsedMs < SWIPE_IDLE_MS)
+                moveInterval = elapsedMs;
             trail = lastPosition !== null && settings.enable_animations
-                ? motionBlurDistance(position - lastPosition, elapsedMs) : 0;
+                ? motionBlurDistance(position - lastPosition, moveInterval) : 0;
             lastPosition = position;
             lastMove = now;
+        } else if (!trail || elapsedMs >= SWIPE_IDLE_MS || !settings.enable_animations) {
+            trail = 0;
+            timeline.stop();
         }
 
+        if (budget.exhausted)
+            timeline.stop();
         if (allowBlur && trail) {
             if (!effect) {
                 effect = new WorkspaceMotionBlur();
                 viewport.add_effect_with_name('workspace-bar-motion-blur', effect);
             }
-            effect.setTrail(vertical ? 0 : trail / width, vertical ? trail / height : 0);
+            // A normal gap between input samples holds the exposure. Once
+            // the hand pauses, taper it to zero across the remaining frames.
+            const hold = Math.min(1, (SWIPE_IDLE_MS - (now - lastMove) / 1000) /
+                (SWIPE_IDLE_MS - SWIPE_HOLD_MS));
+            const visibleTrail = trail * hold;
+            effect.setTrail(vertical ? 0 : visibleTrail, vertical ? visibleTrail : 0);
         } else if (effect) {
             viewport.remove_effect(effect);
             effect = null;
@@ -311,7 +339,7 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
 
     monitor.connectObject(
         'notify::progress', () => {
-            if (!timeline.is_playing())
+            if (!budget.exhausted && !timeline.is_playing())
                 timeline.start();
         },
         'destroy', () => {
@@ -331,19 +359,53 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
     });
 }
 
+// The Shell owns the controller instance. Extensions can also change the
+// methods on its prototype while this instance is in use.
+function wrapMethod(controller, name, wrap) {
+    const own = Object.hasOwn(controller, name);
+    const original = controller[name];
+    const prototype = Object.getPrototypeOf(controller);
+    function next(...args) {
+        return (own ? original : prototype[name]).apply(this, args);
+    }
+    let invoke = wrap(next);
+    function dispatch(...args) {
+        return invoke.apply(this, args);
+    }
+    controller[name] = dispatch;
+    return () => {
+        // A later instance wrapper can still have a reference to dispatch.
+        invoke = next;
+        if (controller[name] !== dispatch)
+            return;
+        if (own)
+            controller[name] = original;
+        else
+            delete controller[name];
+    };
+}
+
 function installWorkspaceAnimationHook(bar) {
     const controller = Main.wm?._workspaceAnimation;
     if (!controller || typeof controller.animateSwitch !== 'function' ||
+        typeof controller.cancelSwitchAnimation !== 'function' ||
         typeof controller._prepareWorkspaceSwitch !== 'function')
         return null;
 
-    const prepare = controller._prepareWorkspaceSwitch;
-    const animate = controller.animateSwitch;
     const tracks = new Map();
     let budget = null;
+    let interrupted = null;
+    let paintId = 0;
+    function clearInterrupted() {
+        interrupted = null;
+        if (paintId) {
+            global.stage.disconnect(paintId);
+            paintId = 0;
+        }
+    }
     // Keyboard, click, wheel and the already-bound swipe tracker all call
     // this method once the Shell knows which monitors will actually move.
-    controller._prepareWorkspaceSwitch = function (...args) {
+    const undoPrepare = wrapMethod(controller, '_prepareWorkspaceSwitch', prepare => function (...args) {
         const previous = this._switchData;
         const result = prepare.apply(this, args);
         const monitors = this._switchData?.monitors;
@@ -363,25 +425,66 @@ function installWorkspaceAnimationHook(bar) {
                 trackMonitorMotion(monitor, bar, tracks, budget);
         }
         return result;
-    };
+    });
 
-    controller.animateSwitch = function (...args) {
-        const result = animate.apply(this, args);
+    // A second activation cancels and destroys the old scene before Shell
+    // builds the new one. Keep only the two visible workspaces and their
+    // positions, and only until the next paint.
+    const undoCancel = wrapMethod(controller, 'cancelSwitchAnimation', cancel => function (...args) {
+        clearInterrupted();
+        const data = this._switchData;
+        const groups = data?.monitors[0]?._workspaceGroups;
+        if (data?.inProgress && !data.gestureActivated && groups?.length === 2) {
+            const fractions = new Map();
+            for (const monitor of data.monitors) {
+                const [a, b] = monitor.getSnapPoints();
+                if (a !== b)
+                    fractions.set(monitor.index, Math.max(0, Math.min(1, (monitor.progress - a) / (b - a))));
+            }
+            interrupted = {first: groups[0].workspace, second: groups[1].workspace, fractions};
+            paintId = global.stage.connect('after-paint', clearInterrupted);
+        }
+        return cancel.apply(this, args);
+    });
+
+    const undoAnimate = wrapMethod(controller, 'animateSwitch', animate => function (from, to, ...args) {
+        const saved = interrupted;
+        clearInterrupted();
+        const manager = global.workspace_manager;
+        const source = manager.get_workspace_by_index(from);
+        const target = manager.get_workspace_by_index(to);
+        const samePair = saved && ((saved.first === source && saved.second === target) ||
+            (saved.second === source && saved.first === target));
+        let duration = WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor;
+        const primaryFraction = samePair ? saved.fractions.get(Main.layoutManager.primaryIndex) : undefined;
+        if (primaryFraction !== undefined) {
+            const remaining = target === saved.first ? primaryFraction : 1 - primaryFraction;
+            duration *= Math.sqrt(remaining);
+        }
+        const result = animate.call(this, from, to, ...args);
         // A synchronous switch has already destroyed the monitor groups.
         for (const monitor of this._switchData?.monitors ?? []) {
             const transition = monitor.get_transition('progress');
             if (transition) {
-                transition.set_duration(Math.round(
-                    WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor));
+                if (samePair && saved.fractions.has(monitor.index)) {
+                    const a = monitor.getWorkspaceProgress(saved.first);
+                    const b = monitor.getWorkspaceProgress(saved.second);
+                    const position = a + (b - a) * saved.fractions.get(monitor.index);
+                    monitor.progress = position;
+                    transition.set_from(position);
+                }
+                transition.set_duration(Math.max(1, Math.round(duration)));
                 transition.set_cubic_bezier_progress(WORKSPACE_BEZIER_P1, WORKSPACE_BEZIER_P2);
             }
         }
         return result;
-    };
+    });
 
     return () => {
-        controller.animateSwitch = animate;
-        controller._prepareWorkspaceSwitch = prepare;
+        clearInterrupted();
+        undoAnimate();
+        undoCancel();
+        undoPrepare();
         budget?.closeFence();
         for (const stop of tracks.values())
             stop();
@@ -397,27 +500,23 @@ export default class WorkspaceBarExtension extends Extension {
         this._bar = new WorkspaceBar();
         Main.panel.addToStatusArea(this.uuid, this._bar, 0, 'left');
 
-        this._restoreAnimationHook = installWorkspaceAnimationHook(this._bar);
+        const restoreAnimationHook = installWorkspaceAnimationHook(this._bar);
 
         // The bar takes the place of the Activities button. Hide the button
         // itself, not its container: the panel shows every container again
         // on each session-mode change, such as unlocking the screen.
         const activities = Main.panel.statusArea.activities;
-        this._hiddenActivities = activities?.visible ? activities : null;
-        this._hiddenActivities?.hide();
+        const hiddenActivities = activities?.visible ? activities : null;
+        this._bar.connect('destroy', () => {
+            this._bar = null;
+            restoreAnimationHook?.();
+            if (hiddenActivities && Main.panel.statusArea.activities === hiddenActivities)
+                hiddenActivities.show();
+        });
+        hiddenActivities?.hide();
     }
 
     disable() {
-        const bar = this._bar;
-        const restoreAnimationHook = this._restoreAnimationHook;
-        const activities = this._hiddenActivities;
-        this._bar = null;
-        this._restoreAnimationHook = null;
-        this._hiddenActivities = null;
-
-        restoreAnimationHook?.();
-        if (activities && Main.panel.statusArea.activities === activities)
-            activities.show();
-        bar?.destroy();
+        this._bar?.destroy();
     }
 }
