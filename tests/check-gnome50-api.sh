@@ -46,7 +46,9 @@ need(typeof Clutter.Actor.prototype.insert_child_below === "function", "Clutter.
 need(typeof Clutter.Actor.prototype.get_resource_scale === "function", "Clutter.Actor.get_resource_scale");
 need(typeof Clutter.Transition.prototype.set_from === "function", "Clutter.Transition.set_from");
 need(GObject.signal_lookup("workspaces-reordered", Meta.WorkspaceManager) !== 0, "Meta.WorkspaceManager::workspaces-reordered");
-need(typeof Cogl.Context.prototype.get_latest_sync_fd === "function", "Cogl.Context.get_latest_sync_fd");
+need(typeof Cogl.Offscreen.new_with_texture === "function" && typeof Cogl.Texture2D.new_with_size === "function", "Cogl offscreen textures");
+need(typeof Clutter.LayerNode.new_to_framebuffer === "function" && typeof Clutter.PipelineNode.new === "function", "Clutter render layers");
+need(Clutter.EffectPaintFlags.ACTOR_DIRTY !== undefined, "Clutter effect paint context");
 for (const name of ["activate", "list_windows"])
     need(typeof Meta.Workspace.prototype[name] === "function", `Meta.Workspace.${name}`);
 need(GObject.signal_lookup("window-added", Meta.Workspace) !== 0, "Meta.Workspace::window-added");
@@ -54,7 +56,9 @@ need(typeof Meta.Window.prototype.is_on_all_workspaces === "function", "Meta.Win
 need(typeof Shell.Stack === "function" && typeof St.Entry === "function" &&
     typeof St.ScrollView === "function", "Shell.Stack, St.Entry and St.ScrollView");
 need(typeof Graphene.Point === "function", "Graphene.Point");
-need(typeof Shell.GLSLEffect === "function" && Cogl.SnippetHook.FRAGMENT !== undefined, "Shell.GLSLEffect fragment hook");
+need(typeof Clutter.Effect.prototype.queue_repaint === "function" && typeof Clutter.ActorNode === "function", "Clutter effect painting");
+need(typeof Cogl.Snippet.new === "function" && Cogl.SnippetHook.FRAGMENT !== undefined, "Cogl fragment hook");
+need(typeof Cogl.Pipeline.prototype.set_uniform_1f === "function", "Cogl scalar shader uniforms");
 need(typeof Clutter.BinLayout === "function" && typeof Clutter.Timeline === "function", "Clutter.BinLayout and Clutter.Timeline");
 need(Clutter.AnimationMode.CUBIC_BEZIER !== undefined && Clutter.AnimationMode.EASE_OUT_CUBIC !== undefined, "Clutter.AnimationMode");
 need(Meta.MotionDirection.LEFT !== undefined && Meta.MotionDirection.RIGHT !== undefined, "Meta.MotionDirection");

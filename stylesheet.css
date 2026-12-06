@@ -47,16 +47,3 @@
 .workspace-bar-menu .editable-menu-item .icon-button {
   padding: 6px;
 }
-
-.workspace-bar-reveal-horizontal, .workspace-bar-reveal-vertical {
-    background-gradient-start: rgba(0, 0, 0, 0.20);
-    background-gradient-end: transparent;
-}
-
-.workspace-bar-reveal-horizontal {
-    background-gradient-direction: horizontal;
-}
-
-.workspace-bar-reveal-vertical {
-    background-gradient-direction: vertical;
-}
