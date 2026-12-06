@@ -23,7 +23,7 @@ imports.gi.versions.Graphene = "1.0";
 imports.gi.versions.Meta = "18";
 imports.gi.versions.Shell = "18";
 imports.gi.versions.St = "18";
-const {Atk, Clutter, Cogl, GObject, Graphene, Meta, Shell, St} = imports.gi;
+const {Atk, Clutter, Cogl, Gio, GObject, Graphene, Meta, Shell, St} = imports.gi;
 const need = (ok, what) => {
     if (!ok)
         throw new Error(`GNOME Shell 50 API is missing: ${what}`);
@@ -56,6 +56,8 @@ need(typeof Meta.Window.prototype.is_on_all_workspaces === "function", "Meta.Win
 need(typeof Shell.Stack === "function" && typeof St.Entry === "function" &&
     typeof St.ScrollView === "function", "Shell.Stack, St.Entry and St.ScrollView");
 need(typeof Graphene.Point === "function", "Graphene.Point");
+need(typeof Clutter.Actor.prototype.get_context === "function" && typeof Clutter.Backend.prototype.get_cogl_context === "function", "Clutter render context");
+need(typeof Gio.MemoryMonitor.dup_default === "function", "Gio.MemoryMonitor.dup_default");
 need(typeof Clutter.Effect.prototype.queue_repaint === "function" && typeof Clutter.ActorNode === "function", "Clutter effect painting");
 need(typeof Cogl.Snippet.new === "function" && Cogl.SnippetHook.FRAGMENT !== undefined, "Cogl fragment hook");
 need(typeof Cogl.Pipeline.prototype.set_uniform_1f === "function", "Cogl scalar shader uniforms");

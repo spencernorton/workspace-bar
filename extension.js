@@ -41,8 +41,8 @@ const SWIPE_IDLE_MS = 40;
 // about 30 Hz during that part of the slide; the scroll uses every display tick.
 const SOURCE_INTERVAL_US = 32_000;
 const WIDE_TRAIL = 12;
-// Retain empty buffers across a burst of switches, including a GC between them.
-const FRAME_REUSE_MS = 1200;
+// Allocate one empty buffer pair per idle interval, outside switch animation.
+const BUFFER_WARMUP_INTERVAL_MS = 50;
 
 class WorkspaceButton extends St.Button {
     static {
@@ -263,32 +263,33 @@ function allocateFrame(context, width, height, scale, vertical) {
     };
 }
 
-// At most two workspaces intersect each monitor. Recycle both render targets
-// across rapid reversals. Idle slots hold cleared pixels and can be collected.
+// At most two workspaces intersect a monitor. Their cleared color targets
+// survive collections between switches and are dropped on memory pressure,
+// a display configuration change, reduced motion or extension disable.
 class WorkspaceFrames {
     constructor() {
         this.slots = [];
-        this.warm = [];
-        this.coolId = 0;
         this.pendingClear = new Set();
         this.clearId = 0;
     }
 
+    prepare(slot, context, width, height, scale, vertical) {
+        let frame = this.slots[slot];
+        if (!frame || frame.width !== width || frame.height !== height ||
+            frame.scale !== scale || frame.vertical !== vertical || frame.context !== context) {
+            frame = allocateFrame(context, width, height, scale, vertical);
+            this.slots[slot] = frame;
+        }
+        return frame;
+    }
+
     acquire(context, width, height, scale, vertical) {
-        for (let i = 0; i < 2; i++) {
-            let frame = this.warm[i] ?? this.slots[i]?.deref();
-            if (frame?.busy)
+        if (this.retired)
+            return null;
+        for (let slot = 0; slot < 2; slot++) {
+            if (this.slots[slot]?.busy)
                 continue;
-            if (!frame || frame.width !== width || frame.height !== height ||
-                frame.scale !== scale || frame.vertical !== vertical || frame.context !== context) {
-                frame = allocateFrame(context, width, height, scale, vertical);
-                this.slots[i] = new WeakRef(frame);
-            }
-            if (this.coolId) {
-                GLib.Source.remove(this.coolId);
-                this.coolId = 0;
-            }
-            this.warm[i] = frame;
+            const frame = this.prepare(slot, context, width, height, scale, vertical);
             frame.busy = true;
             this.pendingClear.delete(frame);
             return frame;
@@ -303,13 +304,6 @@ class WorkspaceFrames {
             this.clearId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
                 this.clearId = 0;
                 this.clearReleased();
-                if (!this.coolId && this.warm.every(slot => !slot.busy)) {
-                    this.coolId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FRAME_REUSE_MS, () => {
-                        this.coolId = 0;
-                        this.warm.length = 0;
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
                 return GLib.SOURCE_REMOVE;
             });
         }
@@ -324,12 +318,12 @@ class WorkspaceFrames {
     }
 
     destroy() {
-        if (this.clearId)
+        this.retired = true;
+        if (this.clearId) {
             GLib.Source.remove(this.clearId);
-        if (this.coolId)
-            GLib.Source.remove(this.coolId);
+            this.clearId = 0;
+        }
         this.clearReleased();
-        this.warm.length = 0;
         this.slots.length = 0;
     }
 }
@@ -603,6 +597,62 @@ function installWorkspaceAnimationHook(bar) {
 
     const tracks = new Map();
     const framePools = new Map();
+    let warmupId = 0;
+    function poolFor(index) {
+        if (!framePools.has(index))
+            framePools.set(index, new WorkspaceFrames());
+        return framePools.get(index);
+    }
+
+    function discardPools() {
+        if (warmupId) {
+            GLib.Source.remove(warmupId);
+            warmupId = 0;
+        }
+        for (const pool of framePools.values())
+            pool.destroy();
+        framePools.clear();
+    }
+
+    function warmDisplayBuffers() {
+        discardPools();
+        if (!St.Settings.get().enable_animations)
+            return;
+        const layout = Main.layoutManager;
+        const monitors = bar._mutterSettings.get_boolean('workspaces-only-on-primary')
+            ? layout.monitors.filter(m => m.index === layout.primaryIndex) : layout.monitors;
+        if (!monitors.length)
+            return;
+        // Give each display one slot before preparing its second. A switch
+        // starting during setup can still acquire either slot on demand.
+        let next = 0;
+        warmupId = GLib.timeout_add(GLib.PRIORITY_LOW, BUFFER_WARMUP_INTERVAL_MS, () => {
+            const monitor = monitors[next % monitors.length];
+            const slot = Math.floor(next / monitors.length);
+            const pool = poolFor(monitor.index);
+            if (!controller._switchData && !pool.slots[slot]) {
+                try {
+                    const context = global.stage.get_context().get_backend().get_cogl_context();
+                    pool.prepare(slot, context, monitor.width, monitor.height,
+                        Math.ceil(monitor.geometry_scale), global.workspace_manager.layout_rows === -1);
+                } catch {
+                    // A display may be going away. Normal paint can retry
+                    // with the actual actor allocation and rendering context.
+                }
+            }
+            if (++next < 2 * monitors.length)
+                return GLib.SOURCE_CONTINUE;
+            warmupId = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    Main.layoutManager.connectObject('monitors-changed', warmDisplayBuffers, bar);
+    global.workspace_manager.connectObject('notify::layout-rows', warmDisplayBuffers, bar);
+    bar._mutterSettings.connectObject('changed::workspaces-only-on-primary', warmDisplayBuffers, bar);
+    St.Settings.get().connectObject('notify::enable-animations', warmDisplayBuffers, bar);
+    Gio.MemoryMonitor.dup_default().connectObject('low-memory-warning', discardPools, bar);
+    warmDisplayBuffers();
     let interrupted = null;
     let paintId = 0;
     function clearInterrupted() {
@@ -629,9 +679,7 @@ function installWorkspaceAnimationHook(bar) {
 
         if (St.Settings.get().enable_animations) {
             for (const monitor of monitors) {
-                if (!framePools.has(monitor.index))
-                    framePools.set(monitor.index, new WorkspaceFrames());
-                trackMonitorMotion(monitor, bar, tracks, framePools.get(monitor.index));
+                trackMonitorMotion(monitor, bar, tracks, poolFor(monitor.index));
             }
         }
         return result;
@@ -687,9 +735,7 @@ function installWorkspaceAnimationHook(bar) {
         for (const stop of tracks.values())
             stop();
         tracks.clear();
-        for (const pool of framePools.values())
-            pool.destroy();
-        framePools.clear();
+        discardPools();
     };
 }
 

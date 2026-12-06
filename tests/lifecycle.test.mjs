@@ -345,7 +345,11 @@ const wm = {
     }), {_swipeTracker: {enabled: true}, _switchData: null}),
 };
 const origPrepareSwitch = wm._workspaceAnimation._prepareWorkspaceSwitch;
-const layoutManager = {primaryIndex: 0, monitors: [{width: 1920, height: 1080}]};
+const layoutManager = Object.assign(new Emitter(), {
+    primaryIndex: 0, monitors: [{index: 0, width: 1920, height: 1080, geometry_scale: 1}],
+});
+const motionSettings = Object.assign(new Emitter(), {enable_animations: true, slow_down_factor: 1});
+const memoryMonitor = new Emitter();
 const shellExtension = {enabled: true};
 
 class Timeline extends Emitter {
@@ -394,7 +398,7 @@ globalThis.__stubs = {
         EVENT_STOP: true,
         KEY_e: 101,
     },
-    Gio: {Settings},
+    Gio: {Settings, MemoryMonitor: {dup_default: () => memoryMonitor}},
     GObject: {registerClass: (klass, maybeKlass) => maybeKlass ?? klass, signals: Symbol('signals'), BindingFlags: {DEFAULT: 0}},
     Graphene: {Point: class { constructor(params = {}) { Object.assign(this, params); } }},
     Meta: {
@@ -402,7 +406,7 @@ globalThis.__stubs = {
     },
     Shell: {Stack: Actor},
     St: {
-        Settings: {get: () => ({enable_animations: true, slow_down_factor: 1})},
+        Settings: {get: () => motionSettings},
         Bin: Actor, BoxLayout: Actor, Button, Entry, Label, ScrollView: Actor, Widget: Actor,
         ButtonMask: {ONE: 1}, DirectionType: {TAB_FORWARD: 0}, Side: {TOP: 0},
         ThemeContext: {get_for_stage: () => themeContext},
@@ -703,7 +707,7 @@ test('changing content is sampled during fast travel and refreshed on a scene ch
     }
 });
 
-test('two render targets survive reversals, clear idle pixels, and cool after the burst', t => {
+test('two cleared render targets survive idle and are retired on memory pressure', t => {
     const {GLib} = globalThis.__stubs;
     const callbacks = new Map();
     let nextId = 0;
@@ -735,7 +739,7 @@ test('two render targets survive reversals, clear idle pixels, and cool after th
         monitor.emit('notify::progress');
         monitor.timeline.emit('new-frame');
         const pool = monitor._workspaceGroups[0].effect.frames;
-        pool.slots = frames.map(frame => new WeakRef(frame));
+        pool.slots = [...frames];
         const take = () => pool.acquire(context, 1920, 1080, 1, false);
         assert.equal(take(), frames[0]);
         assert.equal(take(), frames[1]);
@@ -747,17 +751,16 @@ test('two render targets survive reversals, clear idle pixels, and cool after th
         frames.forEach(frame => pool.release(frame));
         run(pool.clearId);
         assert.equal(clears, 4);
-        assert.deepEqual(pool.warm, frames);
-        const expiry = pool.coolId;
+        assert.deepEqual(pool.slots, frames);
         assert.equal(take(), frames[0]);
-        assert.ok(!callbacks.has(expiry));
+        assert.equal(take(), frames[1]);
         pool.release(frames[0]);
+        memoryMonitor.emit('low-memory-warning', 100);
+        assert.equal(pool.slots.length, 0);
+        assert.equal(take(), null, 'a retiring monitor must not allocate on a pressure signal');
+        pool.release(frames[1]);
         run(pool.clearId);
-        run(pool.coolId);
-        assert.equal(pool.warm.length, 0);
-        assert.equal(take(), frames[0]);
-        pool.release(frames[0]);
-        pool.destroy();
+        assert.equal(clears, 8, 'the last active frame must also clear when released');
         assert.equal(callbacks.size, 0);
     } finally {
         controller._finishWorkspaceSwitch(controller._switchData);
