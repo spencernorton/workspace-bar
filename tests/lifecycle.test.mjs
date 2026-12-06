@@ -719,6 +719,10 @@ test('a ready fence reveals a held trail and a flick after a pause uses the inpu
         paint(16668, -12);
         assert.equal(paint(62000), null);
         assert.ok(paint(516668, -8).uploads.at(-1)[0] > 0); // First movement after the hold.
+        paint(520835, -6);
+        assert.equal(paint(600000), null);
+        assert.equal(paint(1000000, -4), null); // A two-pixel nudge after a pause stays sharp.
+        assert.ok(paint(1016668, -20).uploads.at(-1)[0] < 0);
     } finally {
         controller._finishWorkspaceSwitch(controller._switchData);
     }

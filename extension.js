@@ -307,7 +307,10 @@ function trackMonitorMotion(monitor, bar, tracks, budget) {
         const allowBlur = budget.allowsBlur(now);
         const elapsedMs = (now - lastMove) / 1000;
         if (position !== lastPosition) {
-            if (lastPosition !== null && elapsedMs > 0 && elapsedMs < SWIPE_IDLE_MS)
+            // The first nudge after a pause has no recent input cadence.
+            if (elapsedMs >= SWIPE_IDLE_MS)
+                moveInterval = Math.max(moveInterval, SWIPE_HOLD_MS);
+            else if (lastPosition !== null && elapsedMs > 0)
                 moveInterval = elapsedMs;
             trail = lastPosition !== null && settings.enable_animations
                 ? motionBlurDistance(position - lastPosition, moveInterval) : 0;
@@ -385,6 +388,45 @@ function wrapMethod(controller, name, wrap) {
     };
 }
 
+function retimeSlide(monitors, saved) {
+    // Another extension can redirect a switch, or change the layout. Only
+    // reuse positions when the scene Shell actually built has the same two
+    // workspaces on the same sides of every participating monitor.
+    const resume = saved && monitors.every(monitor => {
+        const groups = monitor._workspaceGroups;
+        return groups?.length === 2 && saved.fractions.has(monitor.index) &&
+            groups[0].workspace === saved.first && groups[1].workspace === saved.second &&
+            Math.sign(groups[1].x - groups[0].x) === saved.dx &&
+            Math.sign(groups[1].y - groups[0].y) === saved.dy;
+    });
+    let duration = WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor;
+    if (resume) {
+        const primary = monitors.find(m => m.index === Main.layoutManager.primaryIndex);
+        const transition = primary?.get_transition('progress');
+        if (transition) {
+            const [a, b] = primary.getSnapPoints();
+            if (a !== b) {
+                const target = transition.get_interval().peek_final_value();
+                const remaining = Math.abs((target - a) / (b - a) - saved.fractions.get(primary.index));
+                duration *= Math.sqrt(Math.min(1, remaining));
+            }
+        }
+    }
+    for (const monitor of monitors) {
+        const transition = monitor.get_transition('progress');
+        if (!transition)
+            continue;
+        if (resume) {
+            const [a, b] = monitor.getSnapPoints();
+            const position = a + (b - a) * saved.fractions.get(monitor.index);
+            monitor.progress = position;
+            transition.set_from(position);
+        }
+        transition.set_duration(Math.max(1, Math.round(duration)));
+        transition.set_cubic_bezier_progress(WORKSPACE_BEZIER_P1, WORKSPACE_BEZIER_P2);
+    }
+}
+
 function installWorkspaceAnimationHook(bar) {
     const controller = Main.wm?._workspaceAnimation;
     if (!controller || typeof controller.animateSwitch !== 'function' ||
@@ -431,52 +473,37 @@ function installWorkspaceAnimationHook(bar) {
     // builds the new one. Keep only the two visible workspaces and their
     // positions, and only until the next paint.
     const undoCancel = wrapMethod(controller, 'cancelSwitchAnimation', cancel => function (...args) {
-        clearInterrupted();
         const data = this._switchData;
-        const groups = data?.monitors[0]?._workspaceGroups;
-        if (data?.inProgress && !data.gestureActivated && groups?.length === 2) {
+        if (!data)
+            return cancel.apply(this, args);
+        clearInterrupted();
+        const groups = data.monitors[0]?._workspaceGroups;
+        if (data.inProgress && !data.gestureActivated && groups?.length === 2) {
             const fractions = new Map();
             for (const monitor of data.monitors) {
                 const [a, b] = monitor.getSnapPoints();
-                if (a !== b)
-                    fractions.set(monitor.index, Math.max(0, Math.min(1, (monitor.progress - a) / (b - a))));
+                if (a !== b) {
+                    const fraction = (monitor.progress - a) / (b - a);
+                    fractions.set(monitor.index, Math.max(0, Math.min(1, fraction)));
+                }
             }
-            interrupted = {first: groups[0].workspace, second: groups[1].workspace, fractions};
+            const [first, second] = groups;
+            interrupted = {
+                first: first.workspace, second: second.workspace, fractions,
+                dx: Math.sign(second.x - first.x), dy: Math.sign(second.y - first.y),
+            };
             paintId = global.stage.connect('after-paint', clearInterrupted);
         }
         return cancel.apply(this, args);
     });
 
-    const undoAnimate = wrapMethod(controller, 'animateSwitch', animate => function (from, to, ...args) {
+    const undoAnimate = wrapMethod(controller, 'animateSwitch', animate => function (...args) {
         const saved = interrupted;
         clearInterrupted();
-        const manager = global.workspace_manager;
-        const source = manager.get_workspace_by_index(from);
-        const target = manager.get_workspace_by_index(to);
-        const samePair = saved && ((saved.first === source && saved.second === target) ||
-            (saved.second === source && saved.first === target));
-        let duration = WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor;
-        const primaryFraction = samePair ? saved.fractions.get(Main.layoutManager.primaryIndex) : undefined;
-        if (primaryFraction !== undefined) {
-            const remaining = target === saved.first ? primaryFraction : 1 - primaryFraction;
-            duration *= Math.sqrt(remaining);
-        }
-        const result = animate.call(this, from, to, ...args);
+        const result = animate.apply(this, args);
         // A synchronous switch has already destroyed the monitor groups.
-        for (const monitor of this._switchData?.monitors ?? []) {
-            const transition = monitor.get_transition('progress');
-            if (transition) {
-                if (samePair && saved.fractions.has(monitor.index)) {
-                    const a = monitor.getWorkspaceProgress(saved.first);
-                    const b = monitor.getWorkspaceProgress(saved.second);
-                    const position = a + (b - a) * saved.fractions.get(monitor.index);
-                    monitor.progress = position;
-                    transition.set_from(position);
-                }
-                transition.set_duration(Math.max(1, Math.round(duration)));
-                transition.set_cubic_bezier_progress(WORKSPACE_BEZIER_P1, WORKSPACE_BEZIER_P2);
-            }
-        }
+        if (this._switchData)
+            retimeSlide(this._switchData.monitors, saved);
         return result;
     });
 

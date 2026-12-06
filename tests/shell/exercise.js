@@ -1,5 +1,6 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -40,6 +41,63 @@ async function checkTrailPixels(Effect, {wait, expect}) {
         }
     } finally {
         card.destroy();
+    }
+}
+
+async function checkInterruptedScenes(controller, buttons, {wait, expect}) {
+    const {LEFT, RIGHT} = Meta.MotionDirection;
+    // Keep the active workspace in every synthetic scene. Shell uses it to
+    // initialize each real monitor group before the animation starts.
+    buttons[1].emit('clicked', 1);
+    await wait(450);
+    const prototype = Object.getPrototypeOf(controller);
+    const original = prototype.animateSwitch;
+    const animate = (from, to, direction) => controller.animateSwitch(from, to, direction, () => {});
+    try {
+        for (const scenario of ['duplicate cancel', 'flipped', 'redirected', 'expired']) {
+            animate(0, 1, RIGHT);
+            const positions = new Map();
+            const fullDuration = controller._switchData.monitors[0].get_transition('progress').get_duration();
+            for (const monitor of controller._switchData.monitors) {
+                const [a, b] = monitor.getSnapPoints();
+                monitor.progress = a + (b - a) / 4;
+                positions.set(monitor.index, monitor.progress);
+            }
+            controller.cancelSwitchAnimation();
+            controller.cancelSwitchAnimation();
+            if (scenario === 'expired') {
+                await new Promise(resolve => {
+                    const id = global.stage.connect('after-paint', () => {
+                        global.stage.disconnect(id);
+                        resolve();
+                    });
+                    global.stage.queue_redraw();
+                });
+            }
+            if (scenario === 'redirected') {
+                prototype.animateSwitch = function (from, _to, _direction, complete) {
+                    return original.call(this, from, 2, RIGHT, complete);
+                };
+            }
+            animate(1, 0, scenario === 'flipped' ? RIGHT : LEFT);
+            for (const monitor of controller._switchData.monitors) {
+                const expected = scenario === 'duplicate cancel' ? positions.get(monitor.index)
+                    : monitor.getWorkspaceProgress(global.workspace_manager.get_active_workspace());
+                expect(Math.abs(monitor.progress - expected) < 0.002,
+                    `Incorrect start for ${scenario} on monitor ${monitor.index}`);
+                const expectedDuration = scenario === 'duplicate cancel' ? fullDuration / 2 : fullDuration;
+                expect(Math.abs(monitor.get_transition('progress').get_duration() - expectedDuration) <= 2,
+                    `Incorrect duration for ${scenario} on monitor ${monitor.index}`);
+            }
+            prototype.animateSwitch = original;
+            controller.cancelSwitchAnimation();
+            await wait(50);
+        }
+    } finally {
+        prototype.animateSwitch = original;
+        controller.cancelSwitchAnimation();
+        buttons[0].emit('clicked', 1);
+        await wait(450);
     }
 }
 
@@ -104,6 +162,7 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
                 'Reversing jumped to the far end of the slide');
         await wait(450);
         expect(!controller._switchData && highlightMatches(), 'The reverse switch did not settle');
+        await checkInterruptedScenes(controller, buttons, {wait, expect});
 
         const active = manager.get_active_workspace();
         manager.reorder_workspace(active, 1);
