@@ -12,6 +12,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
+import Mtk from 'gi://Mtk';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -21,6 +22,8 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {
     accentPill,
     buildWorkspaceModel,
+    cubicBezier,
+    displayClock,
     motionBlurDistance,
     workspaceAccessibleName,
 } from './model.js';
@@ -34,13 +37,19 @@ const EMPTY_OPACITY = 166;
 const WORKSPACE_ANIMATION_DURATION = 360;
 const WORKSPACE_BEZIER_P1 = new Graphene.Point({x: 0.28, y: 0.08});
 const WORKSPACE_BEZIER_P2 = new Graphene.Point({x: 0.20, y: 1});
+const slideCurve = cubicBezier(0.28, 0.08, 0.20, 1);
+// The end of a touchpad swipe keeps GNOME's ease-out-cubic.
+const swipeCurve = time => 1 - (1 - Math.min(1, time)) ** 3;
 // A display can paint several frames between touchpad position updates.
 const SWIPE_HOLD_MS = 22;
 const SWIPE_IDLE_MS = 40;
 // Broad motion hides individual video frames. Composite changing contents at
-// about 30 Hz during that part of the slide; the scroll uses every display tick.
+// about 30 Hz during that part of the slide, and for a workspace that is mostly
+// off the display; the scroll uses every display tick.
 const SOURCE_INTERVAL_US = 32_000;
 const WIDE_TRAIL = 12;
+// A slide that goes on for longer, such as a slow swipe, can pause.
+const PAUSE_GUARD_US = 600_000;
 // Allocate one empty buffer pair per idle interval, outside switch animation.
 const BUFFER_WARMUP_INTERVAL_MS = 50;
 
@@ -328,10 +337,34 @@ class WorkspaceFrames {
     }
 }
 
+// Shell slides an opaque copy of the workspaces over the desktop. Mutter looks
+// for hidden windows only among the windows themselves, so it would also draw
+// the whole desktop, with any blur behind its windows, underneath the copy.
+const HiddenDesktop = GObject.registerClass(
+class WorkspaceBarHiddenDesktop extends Clutter.Effect {
+    setScenes(scenes) {
+        this._scenes = scenes;
+        const covered = new Set(scenes.map(scene => scene.index));
+        this._uncovered = Main.layoutManager.monitors
+            .filter(({index}) => !covered.has(index))
+            .map(({x, y, width, height}) => new Mtk.Rectangle({x, y, width, height}));
+    }
+
+    vfunc_paint(node, context, _flags) {
+        const clip = context.get_redraw_clip();
+        // The magnifier paints a copy of the desktop in another place.
+        const hidden = !this.get_actor().is_in_clone_paint() && this._scenes.every(scene => scene.mapped && scene.opacity === 255) &&
+            this._uncovered.every(monitor =>
+                clip?.contains_rectangle(monitor) === Mtk.RegionOverlap.OUT);
+        if (!hidden)
+            node.add_child(new Clutter.ActorNode(this.get_actor(), -1));
+    }
+});
+
 const WorkspaceMotionBlur = GObject.registerClass(
 class WorkspaceMotionBlur extends Clutter.Effect {
-    setTrail(x, y) {
-        const scale = this.get_actor().get_resource_scale();
+    setTrail(x, y, scale = this.get_actor().get_resource_scale()) {
+        this._scale = scale;
         x = Math.sign(x) * Math.round(Math.abs(x) * scale);
         y = Math.sign(y) * Math.round(Math.abs(y) * scale);
         if (this._x === x && this._y === y)
@@ -364,7 +397,7 @@ class WorkspaceMotionBlur extends Clutter.Effect {
             return;
         }
         const {width, height} = actor;
-        const scale = actor.get_resource_scale();
+        const scale = this._scale;
         const vertical = y !== 0;
         let f = this._frame;
         if (!f || f.width !== width || f.height !== height || f.scale !== scale || f.vertical !== vertical) {
@@ -399,8 +432,11 @@ class WorkspaceMotionBlur extends Clutter.Effect {
         }
         this._pending ||= !!(flags & Clutter.EffectPaintFlags.ACTOR_DIRTY);
         const now = GLib.get_monotonic_time();
+        // Each workspace takes its turn within the interval, so that displays
+        // do not all composite their contents in the same frame.
+        const turn = time => Math.floor((time + (this.phase ?? 0)) / SOURCE_INTERVAL_US);
         const capture = !this._fresh || (this._pending &&
-            (reach < WIDE_TRAIL || now - this._captured >= SOURCE_INTERVAL_US));
+            ((reach < WIDE_TRAIL && !this.minor) || turn(now) !== turn(this._captured)));
         if (capture) {
             const source = Clutter.LayerNode.new_to_framebuffer(f.source.framebuffer, f.redirect);
             source.add_child(new Clutter.ActorNode(actor, 255));
@@ -429,13 +465,68 @@ class WorkspaceMotionBlur extends Clutter.Effect {
     }
 });
 
-function trackMonitorMotion(monitor, bar, tracks, frames) {
+// GJS frees memory in a single pause, 60 to 110 ms long on a desktop with many
+// extensions. It waits ten seconds to do so, on a low-priority timer of whole
+// seconds, and GLib fires every such timer at the same point of a second. When
+// that point falls within a slide, keep the main loop on more important work
+// until the slide is over.
+class PauseGuard {
+    constructor() {
+        const id = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 1, () => GLib.SOURCE_REMOVE);
+        this._point = GLib.MainContext.default().find_source_by_id(id).get_ready_time();
+        GLib.Source.remove(id);
+        this._id = 0;
+    }
+
+    // Call for each frame of a slide.
+    moved(now) {
+        this._moved = now;
+        if (this._id)
+            return;
+        const wait = 1000 - ((now - this._point) / 1000 % 1000 + 1000) % 1000;
+        this._id = GLib.timeout_add(GLib.PRIORITY_LOW - 1, Math.max(0, Math.floor(wait) - 2), () => {
+            const stop = GLib.get_monotonic_time() + PAUSE_GUARD_US;
+            this._id = GLib.idle_add(GLib.PRIORITY_LOW - 1, () => {
+                const time = GLib.get_monotonic_time();
+                if (time < stop && time - this._moved < SWIPE_IDLE_MS * 1000)
+                    return GLib.SOURCE_CONTINUE;
+                this._id = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    destroy() {
+        if (this._id)
+            GLib.Source.remove(this._id);
+        this._id = 0;
+    }
+}
+
+// The frame schedule and pixel scale of a monitor's own display.
+function viewOf({x, y}) {
+    const layout = new Mtk.Rectangle();
+    return global.stage.peek_stage_views().find(view => {
+        view.get_layout(layout);
+        return layout.x === x && layout.y === y;
+    });
+}
+
+function trackMonitorMotion(monitor, bar, tracks, frames, pauseGuard) {
     const vertical = global.workspace_manager.layout_rows === -1;
     const axis = vertical ? 'y' : 'x';
     const size = vertical ? 'height' : 'width';
     const settings = St.Settings.get();
     const container = monitor._container;
-    const groups = monitor._workspaceGroups.map(actor => ({actor, effect: null}));
+    const {monitors} = Main.layoutManager;
+    const view = monitors[monitor.index] && viewOf(monitors[monitor.index]);
+    const scale = view?.get_scale();
+    const toDisplayTime = displayClock(view?.get_refresh_rate() ?? 0);
+    const groups = monitor._workspaceGroups.map((actor, i) => ({
+        actor, effect: null,
+        phase: (monitor.index + (i % 2) / 2) * SOURCE_INTERVAL_US / Math.max(1, monitors.length),
+    }));
     for (const group of groups) {
         const invalidate = () => group.effect?.invalidateSource();
         group.actor.connectObject('child-added', invalidate, 'child-removed', invalidate,
@@ -447,12 +538,63 @@ function trackMonitorMotion(monitor, bar, tracks, frames) {
     let lastMove = GLib.get_monotonic_time();
     let moveInterval = 1000 / 60;
     let trail = 0;
+    let reported = 0;
+    let displayTime = 0;
+    let slide = null;
+
+    // Shell's transition decides when a switch is over, on one clock for all
+    // monitors. Each monitor places its own frames until then: displays refresh
+    // at their own moments and rates, and a position computed for another
+    // display arrives early, late or twice.
+    function follow(transition, epoch, curve) {
+        unfollow();
+        const interval = transition.get_interval();
+        slide = {
+            transition, epoch, curve, fraction: null,
+            duration: transition.get_duration(),
+            from: interval.peek_initial_value(),
+            to: interval.peek_final_value(),
+        };
+        // The transition has just set its own idea of the position.
+        transition.connectObject('new-frame', () => {
+            epoch.start ??= GLib.get_monotonic_time();
+            if (transition.get_elapsed_time() < slide.duration)
+                place();
+        }, GObject.ConnectFlags.AFTER, monitor);
+    }
+
+    function unfollow() {
+        slide?.transition.disconnectObject(monitor);
+        slide = null;
+    }
+
+    function place() {
+        if (slide.fraction !== null)
+            monitor.progress = slide.from + (slide.to - slide.from) * slide.fraction;
+    }
 
     timeline.connectObject('new-frame', () => {
-        const position = container[axis];
         const now = GLib.get_monotonic_time();
-        const elapsedMs = (now - lastMove) / 1000;
+        reported += timeline.get_delta();
+        const frameMs = toDisplayTime(reported) - displayTime;
+        displayTime += frameMs;
+        const transition = monitor.get_transition('progress');
+        // Whoever pauses or replaces the transition decides where the scene goes.
+        const playing = transition?.is_playing();
+        if (slide && (transition !== slide.transition || !playing))
+            unfollow();
+        if (!slide && playing && transition.get_progress_mode() === Clutter.AnimationMode.EASE_OUT_CUBIC)
+            follow(transition, {start: now - transition.get_elapsed_time() * 1000}, swipeCurve);
+        if (slide?.epoch.start !== undefined) {
+            slide.offset ??= (now - slide.epoch.start) / 1000 - displayTime;
+            slide.fraction = slide.curve((displayTime + slide.offset) / slide.duration);
+            place();
+        }
+
+        const position = container[axis];
+        const elapsedMs = slide ? frameMs : (now - lastMove) / 1000;
         if (position !== lastPosition) {
+            pauseGuard.moved(now);
             if (elapsedMs >= SWIPE_IDLE_MS)
                 moveInterval = Math.max(moveInterval, SWIPE_HOLD_MS);
             else if (elapsedMs > 0)
@@ -461,6 +603,8 @@ function trackMonitorMotion(monitor, bar, tracks, frames) {
                 ? motionBlurDistance(position - lastPosition, moveInterval) : 0;
             lastPosition = position;
             lastMove = now;
+        } else if (slide) {
+            trail = 0;
         } else if (!trail || elapsedMs >= SWIPE_IDLE_MS || !settings.enable_animations) {
             trail = 0;
             timeline.stop();
@@ -479,9 +623,11 @@ function trackMonitorMotion(monitor, bar, tracks, frames) {
                 if (!group.effect) {
                     group.effect = new WorkspaceMotionBlur();
                     group.effect.frames = frames;
+                    group.effect.phase = group.phase;
                     actor.add_effect_with_name('workspace-bar-motion-blur', group.effect);
                 }
-                group.effect.setTrail(vertical ? 0 : exposure, vertical ? exposure : 0);
+                group.effect.minor = Math.abs(offset) > extent / 2;
+                group.effect.setTrail(vertical ? 0 : exposure, vertical ? exposure : 0, scale);
             } else if (group.effect) {
                 group.effect.release();
                 actor.remove_effect(group.effect);
@@ -501,7 +647,8 @@ function trackMonitorMotion(monitor, bar, tracks, frames) {
                 group.effect?.release();
             tracks.delete(monitor);
         }, bar);
-    tracks.set(monitor, () => {
+    tracks.set(monitor, {follow, stop() {
+        unfollow();
         monitor.disconnectObject(bar);
         timeline.disconnectObject(monitor);
         timeline.stop();
@@ -512,7 +659,7 @@ function trackMonitorMotion(monitor, bar, tracks, frames) {
                 actor.remove_effect(effect);
             }
         }
-    });
+    }});
 }
 
 // The Shell owns the controller instance. Extensions can also change the
@@ -553,7 +700,7 @@ function matchesInterruption(monitors, saved) {
     });
 }
 
-function retimeSlide(monitors, saved) {
+function retimeSlide(monitors, saved, tracks) {
     const resume = matchesInterruption(monitors, saved);
     let duration = WORKSPACE_ANIMATION_DURATION * St.Settings.get().slow_down_factor;
     if (resume) {
@@ -570,12 +717,13 @@ function retimeSlide(monitors, saved) {
     }
     const shareClock = monitors.length > 1 &&
         monitors.every(m => m.get_transition('progress')?.get_actor() === m);
+    const epoch = {};
     for (const monitor of monitors) {
         const transition = monitor.get_transition('progress');
         if (!transition)
             continue;
         // A fullscreen game can leave one output's clock idle. Use the
-        // stage's fastest view for timing and keep each monitor as the
+        // stage's fastest view to end the switch and keep each monitor as the
         // transition's animatable target.
         if (shareClock)
             transition.set_actor(global.stage);
@@ -587,6 +735,7 @@ function retimeSlide(monitors, saved) {
         }
         transition.set_duration(Math.max(1, Math.round(duration)));
         transition.set_cubic_bezier_progress(WORKSPACE_BEZIER_P1, WORKSPACE_BEZIER_P2);
+        tracks.get(monitor)?.follow(transition, epoch, slideCurve);
     }
 }
 
@@ -616,6 +765,26 @@ function installWorkspaceAnimationHook(bar) {
         framePools.clear();
     }
 
+    const pauseGuard = new PauseGuard();
+    let hiddenDesktop = null;
+    function showDesktop() {
+        if (hiddenDesktop)
+            global.window_group.remove_effect(hiddenDesktop);
+        hiddenDesktop = null;
+    }
+
+    function hideDesktop(scenes) {
+        showDesktop();
+        // A theme can make the space between the workspaces see-through.
+        if (!scenes.every(scene => scene.get_theme_node().get_background_color().alpha === 255))
+            return;
+        hiddenDesktop = new HiddenDesktop();
+        hiddenDesktop.setScenes(scenes);
+        global.window_group.add_effect_with_name('workspace-bar-hidden-desktop', hiddenDesktop);
+        for (const scene of scenes)
+            scene.connectObject('destroy', showDesktop, bar);
+    }
+
     function warmDisplayBuffers() {
         discardPools();
         if (!St.Settings.get().enable_animations)
@@ -636,7 +805,7 @@ function installWorkspaceAnimationHook(bar) {
                 try {
                     const context = global.stage.get_context().get_backend().get_cogl_context();
                     pool.prepare(slot, context, monitor.width, monitor.height,
-                        Math.ceil(monitor.geometry_scale), global.workspace_manager.layout_rows === -1);
+                        viewOf(monitor)?.get_scale() ?? 1, global.workspace_manager.layout_rows === -1);
                 } catch {
                     // A display may be going away. Normal paint can retry
                     // with the actual actor allocation and rendering context.
@@ -649,7 +818,10 @@ function installWorkspaceAnimationHook(bar) {
         });
     }
 
-    Main.layoutManager.connectObject('monitors-changed', warmDisplayBuffers, bar);
+    Main.layoutManager.connectObject('monitors-changed', () => {
+        showDesktop();
+        warmDisplayBuffers();
+    }, bar);
     global.workspace_manager.connectObject('notify::layout-rows', warmDisplayBuffers, bar);
     bar._mutterSettings.connectObject('changed::workspaces-only-on-primary', warmDisplayBuffers, bar);
     St.Settings.get().connectObject('notify::enable-animations', warmDisplayBuffers, bar);
@@ -681,8 +853,9 @@ function installWorkspaceAnimationHook(bar) {
 
         if (St.Settings.get().enable_animations) {
             for (const monitor of monitors) {
-                trackMonitorMotion(monitor, bar, tracks, poolFor(monitor.index));
+                trackMonitorMotion(monitor, bar, tracks, poolFor(monitor.index), pauseGuard);
             }
+            hideDesktop(monitors);
         }
         return result;
     });
@@ -721,7 +894,7 @@ function installWorkspaceAnimationHook(bar) {
             const result = animate.apply(this, args);
             // A synchronous switch has already destroyed the monitor groups.
             if (this._switchData)
-                retimeSlide(this._switchData.monitors, interrupted === saved ? saved : null);
+                retimeSlide(this._switchData.monitors, interrupted === saved ? saved : null, tracks);
             return result;
         } finally {
             if (interrupted === saved)
@@ -734,9 +907,11 @@ function installWorkspaceAnimationHook(bar) {
         undoAnimate();
         undoCancel();
         undoPrepare();
-        for (const stop of tracks.values())
+        for (const {stop} of tracks.values())
             stop();
         tracks.clear();
+        showDesktop();
+        pauseGuard.destroy();
         discardPools();
     };
 }

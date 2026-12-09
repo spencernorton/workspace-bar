@@ -8,6 +8,8 @@ import {
     accentPill,
     buildWorkspaceModel,
     contrastRatio,
+    cubicBezier,
+    displayClock,
     drawnColour,
     motionBlurDistance,
     renamedWorkspaceNames,
@@ -176,4 +178,41 @@ test('motion trails follow the signed velocity across refresh rates and disappea
     assert.equal(motionBlurDistance(1, 20), 0);
     assert.equal(motionBlurDistance(0, 16), 0);
     assert.equal(motionBlurDistance(10, 0), 0);
+});
+
+test('whole-millisecond animation time becomes evenly spaced refreshes', () => {
+    for (const rate of [60, 120, 144, 165, 240, 360, 480]) {
+        for (const start of [0, 0.4, 0.999]) {
+            const clock = displayClock(rate);
+            const times = Array.from({length: 60}, (_, i) =>
+                clock(Math.floor(start + i * 1000 / rate)));
+            times.forEach((time, i) => assert.ok(Math.abs(time - i * 1000 / rate) < 1e-6,
+                `${rate} Hz, refresh ${i}: ${time}`));
+        }
+    }
+});
+
+test('animation time skips the refreshes a display missed and follows an uneven clock', () => {
+    const missed = displayClock(120);
+    assert.equal(missed(0), 0);
+    assert.ok(Math.abs(missed(25) - 25) < 1e-9);
+    assert.ok(Math.abs(missed(33) - 100 / 3) < 1e-9);
+    // Variable refresh: never further off than the reported time itself.
+    const uneven = displayClock(120);
+    for (const time of [0, 11, 17, 31, 36, 48, 63])
+        assert.ok(Math.abs(uneven(time) - time) <= 1);
+    // An unknown rate leaves the reported time as it is.
+    const unknown = displayClock(0);
+    for (const time of [8, 16, 25])
+        assert.equal(unknown(time), time);
+});
+
+test('the slide curve matches its CSS definition', () => {
+    const linear = cubicBezier(0.25, 0.25, 0.75, 0.75);
+    const ease = cubicBezier(0.25, 0.1, 0.25, 1);
+    for (const x of [0, 0.1, 0.5, 0.9, 1])
+        assert.ok(Math.abs(linear(x) - x) < 1e-6);
+    assert.ok(Math.abs(ease(0.5) - 0.8024) < 1e-3);
+    assert.equal(ease(-1), 0);
+    assert.equal(ease(2), 1);
 });

@@ -4,8 +4,8 @@
 
 // The parts of Workspace Bar that need no GNOME Shell, so that Node can test
 // them: what each button shows, what a rename writes back to the
-// workspace-names setting, the colours of the active workspace, and the
-// directional blur distance during a workspace switch.
+// workspace-names setting, the colours of the active workspace, and the timing
+// and directional blur distance of a workspace switch.
 
 export function workspaceLabel(names, index) {
     return names[index]?.trim() || `Workspace ${index + 1}`;
@@ -105,4 +105,42 @@ export function motionBlurDistance(delta, elapsedMs) {
         return 0;
     const distance = 8 * delta / elapsedMs;
     return Math.abs(distance) < 0.75 ? 0 : Math.max(-MAX_TRAIL, Math.min(MAX_TRAIL, distance));
+}
+
+// Elapsed animation time on a display that refreshes `rate` times a second.
+// Clutter counts it in whole milliseconds, so evenly spaced frames get uneven
+// steps: 8, 8 and 9 ms at 120 Hz, 4 and 5 ms at 240 Hz. Count refreshes
+// instead, and follow the reported time if the two ever part by more than that
+// rounding, as on a variable refresh rate.
+export function displayClock(rate) {
+    const interval = 1000 / rate;
+    let reported = 0;
+    let time = 0;
+    return elapsed => {
+        if (interval > 0 && Number.isFinite(interval))
+            time += Math.round((elapsed - reported) / interval) * interval;
+        reported = elapsed;
+        if (Math.abs(time - elapsed) > 1)
+            time = elapsed;
+        return time;
+    };
+}
+
+// The CSS cubic-bezier() timing function.
+export function cubicBezier(x1, y1, x2, y2) {
+    const at = (a, b, t) => ((3 * a - 3 * b + 1) * t + 3 * b - 6 * a) * t * t + 3 * a * t;
+    return x => {
+        if (x <= 0 || x >= 1)
+            return x <= 0 ? 0 : 1;
+        let low = 0;
+        let high = 1;
+        for (let i = 0; i < 24; i++) {
+            const t = (low + high) / 2;
+            if (at(x1, x2, t) < x)
+                low = t;
+            else
+                high = t;
+        }
+        return at(y1, y2, (low + high) / 2);
+    };
 }

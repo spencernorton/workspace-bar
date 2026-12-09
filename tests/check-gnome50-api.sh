@@ -21,9 +21,10 @@ GI_TYPELIB_PATH="${mutter}:${shell}" LD_LIBRARY_PATH="${shell}:${mutter}" gjs -c
 imports.gi.versions.Clutter = "18";
 imports.gi.versions.Graphene = "1.0";
 imports.gi.versions.Meta = "18";
+imports.gi.versions.Mtk = "18";
 imports.gi.versions.Shell = "18";
 imports.gi.versions.St = "18";
-const {Atk, Clutter, Cogl, Gio, GObject, Graphene, Meta, Shell, St} = imports.gi;
+const {Atk, Clutter, Cogl, Gio, GLib, GObject, Graphene, Meta, Mtk, Shell, St} = imports.gi;
 const need = (ok, what) => {
     if (!ok)
         throw new Error(`GNOME Shell 50 API is missing: ${what}`);
@@ -49,6 +50,15 @@ need(GObject.signal_lookup("workspaces-reordered", Meta.WorkspaceManager) !== 0,
 need(typeof Cogl.Offscreen.new_with_texture === "function" && typeof Cogl.Texture2D.new_with_size === "function", "Cogl offscreen textures");
 need(typeof Clutter.LayerNode.new_to_framebuffer === "function" && typeof Clutter.PipelineNode.new === "function", "Clutter render layers");
 need(Clutter.EffectPaintFlags.ACTOR_DIRTY !== undefined, "Clutter effect paint context");
+need(typeof Clutter.PaintContext.prototype.get_redraw_clip === "function", "Clutter.PaintContext.get_redraw_clip");
+need(typeof Mtk.Region.prototype.contains_rectangle === "function" && Mtk.RegionOverlap.OUT !== undefined, "Mtk.Region.contains_rectangle");
+for (const name of ["get_layout", "get_refresh_rate", "get_scale"])
+    need(typeof Clutter.StageView.prototype[name] === "function", `Clutter.StageView.${name}`);
+for (const name of ["is_in_clone_paint", "peek_stage_views"])
+    need(typeof Clutter.Actor.prototype[name] === "function", `Clutter.Actor.${name}`);
+for (const name of ["get_delta", "get_elapsed_time", "get_progress_mode", "is_playing"])
+    need(typeof Clutter.Timeline.prototype[name] === "function", `Clutter.Timeline.${name}`);
+need(typeof GLib.Source.prototype.get_ready_time === "function", "GLib.Source.get_ready_time");
 for (const name of ["activate", "list_windows"])
     need(typeof Meta.Workspace.prototype[name] === "function", `Meta.Workspace.${name}`);
 need(GObject.signal_lookup("window-added", Meta.Workspace) !== 0, "Meta.Workspace::window-added");
@@ -93,6 +103,8 @@ need ui/workspaceAnimation.js 'cancelSwitchAnimation() {'
 need ui/workspaceAnimation.js 'getSnapPoints() {'
 need ui/workspaceAnimation.js 'this.add_child(this._container)'
 need ui/workspaceAnimation.js 'this.add_child(stickyGroup)'
+need ui/workspaceAnimation.js 'Main.uiGroup.insert_child_above(group, global.window_group)'
+need ui/workspaceAnimation.js "style_class: 'workspace-animation'"
 need misc/animationUtils.js 'export function ensureActorVisibleInScrollView('
 echo "GNOME Shell 50 modules export what the extension imports"
 
