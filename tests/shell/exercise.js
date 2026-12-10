@@ -311,6 +311,8 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         await checkEveryMonitorMoves(controller, buttons, {wait, expect});
         buttons[1].emit('clicked', 1);
         const outgoing = controller._switchData;
+        expect(outgoing.monitors.every(({_monitor: {width}, _workspaceGroups: [a, b]}) => Math.abs(b.x - a.x) === width),
+            'A gap separated the workspaces');
         const primary = outgoing.monitors.find(g => g.index === Main.layoutManager.primaryIndex);
         for (let i = 0; i < 30 && Math.abs(workspaceX(primary)) < 16; i++)
             await wait(5);
