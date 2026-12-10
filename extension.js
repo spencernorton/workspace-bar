@@ -18,6 +18,7 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import {MonitorGroup} from 'resource:///org/gnome/shell/ui/workspaceAnimation.js';
 
 import {
     accentPill,
@@ -50,6 +51,7 @@ const SOURCE_INTERVAL_US = 32_000;
 const WIDE_TRAIL = 12;
 // A slide that goes on for longer, such as a slow swipe, can pause.
 const PAUSE_GUARD_US = 600_000;
+const PAUSE_GUARD_REST_US = 250;
 // Allocate one empty buffer pair per idle interval, outside switch animation.
 const BUFFER_WARMUP_INTERVAL_MS = 50;
 
@@ -488,8 +490,11 @@ class PauseGuard {
             const stop = GLib.get_monotonic_time() + PAUSE_GUARD_US;
             this._id = GLib.idle_add(GLib.PRIORITY_LOW - 1, () => {
                 const time = GLib.get_monotonic_time();
-                if (time < stop && time - this._moved < SWIPE_IDLE_MS * 1000)
+                if (time < stop && time - this._moved < SWIPE_IDLE_MS * 1000) {
+                    // Holding the loop must not also hold a processor core.
+                    GLib.usleep(PAUSE_GUARD_REST_US);
                     return GLib.SOURCE_CONTINUE;
+                }
                 this._id = 0;
                 return GLib.SOURCE_REMOVE;
             });
@@ -739,6 +744,23 @@ function retimeSlide(monitors, saved, tracks) {
     }
 }
 
+// Shell leaves a gap between the workspaces, which slides past as a grey bar.
+function closeWorkspaceGaps() {
+    const prototype = MonitorGroup?.prototype;
+    const original = prototype && Object.getOwnPropertyDescriptor(prototype, 'baseDistance');
+    if (!original?.get || !original.configurable)
+        return null;
+    function get() {
+        const {width, height} = this._monitor;
+        return global.workspace_manager.layout_rows === -1 ? height : width;
+    }
+    Object.defineProperty(prototype, 'baseDistance', {...original, get});
+    return () => {
+        if (Object.getOwnPropertyDescriptor(prototype, 'baseDistance')?.get === get)
+            Object.defineProperty(prototype, 'baseDistance', original);
+    };
+}
+
 function installWorkspaceAnimationHook(bar) {
     const controller = Main.wm?._workspaceAnimation;
     if (!controller || typeof controller.animateSwitch !== 'function' ||
@@ -925,6 +947,7 @@ export default class WorkspaceBarExtension extends Extension {
         Main.panel.addToStatusArea(this.uuid, this._bar, 0, 'left');
 
         const restoreAnimationHook = installWorkspaceAnimationHook(this._bar);
+        const restoreGaps = closeWorkspaceGaps();
 
         // The bar takes the place of the Activities button. Hide the button
         // itself, not its container: the panel shows every container again
@@ -934,6 +957,7 @@ export default class WorkspaceBarExtension extends Extension {
         this._bar.connect('destroy', () => {
             this._bar = null;
             restoreAnimationHook?.();
+            restoreGaps?.();
             if (hiddenActivities && Main.panel.statusArea.activities === hiddenActivities)
                 hiddenActivities.show();
         });

@@ -12,7 +12,8 @@ All notable changes to Workspace Bar are documented here.
 - A switch no longer draws the desktop hidden underneath it. With blurred, translucent windows that halves the work per frame, and the glass of the arriving workspace keeps its colour instead of darkening until the slide ends.
 - Each monitor places the slide by its own refreshes rather than in whole milliseconds on another monitor's clock, so the motion is even at 120 Hz, 240 Hz and on displays of different rates. The end of a touchpad swipe is too.
 - Workspaces with changing contents take turns refreshing them instead of sharing one slow frame. One that is mostly off the display refreshes about 30 times per second.
-- GNOME Shell's memory clean-up, which can freeze a busy desktop for a tenth of a second, waits for a slide to end.
+- GNOME Shell's memory clean-up, which can freeze a busy desktop for a tenth of a second, waits for a slide to end. Waiting leaves the processor idle.
+- Workspaces slide edge to edge, without GNOME's grey bar between them.
 - At fractional scales the motion blur renders at the display's own resolution. At 125% that is 40% of the pixels it used before.
 - On high-refresh displays the blur stays steady between touchpad updates. Constant-speed travel reuses the current shader settings on each monitor.
 

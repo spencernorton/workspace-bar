@@ -407,6 +407,7 @@ globalThis.__stubs = {
     Atk: {Role: {PUSH_BUTTON: 'push button', TOOL_BAR: 'tool bar'}},
     Cogl: {BufferBit: {COLOR: 1}, SnippetHook: {FRAGMENT: 0}},
     GLib: {
+        usleep() {},
         get_monotonic_time: () => performance.now() * 1000,
         PRIORITY_LOW: 300, SOURCE_REMOVE: false, SOURCE_CONTINUE: true,
         idle_add() {}, timeout_add() {}, Source: {remove() {}},
@@ -449,6 +450,11 @@ globalThis.__stubs = {
     },
     'ui/main.js': {layoutManager, panel, wm, extensionManager: {lookup: () => shellExtension}},
     'ui/panelMenu.js': {Button: PanelButton},
+    'ui/workspaceAnimation.js': {MonitorGroup: class {
+        get baseDistance() {
+            return this._monitor.width + 100;
+        }
+    }},
     'ui/popupMenu.js': {Ornament: {NONE: 0, CHECK: 2}, PopupBaseMenuItem, PopupMenu, PopupMenuSection},
     'misc/animationUtils.js': {ensureActorVisibleInScrollView: () => {}},
     'extensions/extension.js': {Extension: class { constructor(metadata) { this.uuid = metadata.uuid; } }},
@@ -1094,6 +1100,22 @@ test('a later prototype hook is called while enabled and remains visible after d
     assert.equal(Object.hasOwn(controller, '_prepareWorkspaceSwitch'), false);
     controller.animateSwitch(1, 0, 0);
     assert.equal(calls, 2);
+});
+
+test('workspaces slide edge to edge only while enabled', () => {
+    const {MonitorGroup} = globalThis.__stubs['ui/workspaceAnimation.js'];
+    const distance = () => Object.assign(new MonitorGroup(), {_monitor: {width: 1920, height: 1080}}).baseDistance;
+    extension.enable();
+    assert.equal(distance(), 1920);
+    extension.disable();
+    assert.equal(distance(), 2020);
+
+    // Another extension that changes the distance later keeps its change.
+    extension.enable();
+    const theirs = {configurable: true, get: () => 7};
+    Object.defineProperty(MonitorGroup.prototype, 'baseDistance', theirs);
+    extension.disable();
+    assert.equal(distance(), 7);
 });
 
 test('external bar destruction restores Shell while a workspace scene exists', () => {
