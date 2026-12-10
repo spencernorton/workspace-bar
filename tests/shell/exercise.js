@@ -75,6 +75,33 @@ async function checkTrailPixels(Effect, {wait, expect}) {
     }
 }
 
+// What is painted counts: a transition can advance without the scene it moves.
+async function checkEveryMonitorMoves(controller, buttons, {wait, expect}) {
+    buttons[1].emit('clicked', 1);
+    const {monitors} = controller._switchData;
+    const painted = new Map(monitors.map(({index}) => [index, []]));
+    const layout = new Mtk.Rectangle();
+    const id = global.stage.connect('after-paint', (_stage, view) => {
+        view.get_layout(layout);
+        const {index} = Main.layoutManager.monitors.find(({x, y}) => x === layout.x && y === layout.y);
+        const scene = controller._switchData?.monitors.find(monitor => monitor.index === index);
+        if (scene)
+            painted.get(index).push(scene.progress);
+    });
+    try {
+        await wait(600);
+    } finally {
+        global.stage.disconnect(id);
+    }
+    for (const [index, progress] of painted) {
+        const tag = `on monitor ${index}: ${progress.map(p => p.toFixed(3))}`;
+        expect(progress.length >= 5 && progress.at(-1) - progress[0] > 0.8, `The slide did not move ${tag}`);
+        expect(progress.every((p, i) => !i || p >= progress[i - 1]), `The slide moved backwards ${tag}`);
+    }
+    buttons[0].emit('clicked', 1);
+    await wait(500);
+}
+
 async function checkInterruptedScenes(controller, buttons, {wait, expect}) {
     const {LEFT, RIGHT} = Meta.MotionDirection;
     // Keep the active workspace in every synthetic scene. Shell uses it to
@@ -172,7 +199,21 @@ async function checkFullscreenScroll(controller, buttons, {wait, expect}) {
             const [a, b] = monitor.getSnapPoints();
             monitor.progress = (a + b) / 2;
         }
-        await wait(40);
+        await wait(80);
+        // The slide covers the desktop, so leaving that out changes nothing.
+        const hidden = global.window_group.get_effect('workspace-bar-hidden-desktop');
+        expect(hidden, 'The desktop underneath the slide was still drawn');
+        for (const {index} of monitors) {
+            const {x, y, width, height} = Main.layoutManager.monitors[index];
+            // Clear of the top bar's clock and a dock on its way out.
+            const rect = new Mtk.Rectangle({x, y: y + Math.floor(height / 4), width, height: Math.floor(height / 2)});
+            const without = (await readStage(rect)).get_pixels();
+            hidden.enabled = false;
+            const drawn = (await readStage(rect)).get_pixels();
+            hidden.enabled = true;
+            expect(without.length === drawn.length && without.every((value, i) => value === drawn[i]),
+                `Leaving out the covered desktop changed monitor ${index}`);
+        }
         for (const monitor of monitors) {
             const group = monitor._workspaceGroups[0];
             const [screenX] = group.get_transformed_position();
@@ -259,12 +300,15 @@ async function exerciseMotion(bar, wm, mutter, {wait, expect}) {
         }
         await wait(500);
         expect(!controller._switchData, 'The last rapid switch did not settle');
+        expect(!global.window_group.get_effect('workspace-bar-hidden-desktop'),
+            'The desktop stayed hidden after a switch');
         expect(clickBlur, 'No painted click transition showed motion blur');
 
         // Shell destroys the old monitor groups on interruption. The new
         // groups should start where each monitor last showed workspace zero.
         const workspaceX = group => group._container.x +
             group._workspaceGroups.find(w => w.workspace.index() === 0).x;
+        await checkEveryMonitorMoves(controller, buttons, {wait, expect});
         buttons[1].emit('clicked', 1);
         const outgoing = controller._switchData;
         const primary = outgoing.monitors.find(g => g.index === Main.layoutManager.primaryIndex);

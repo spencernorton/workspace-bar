@@ -22,8 +22,12 @@ class Emitter {
     connect(signal, fn) { this.handlers.push({signal, fn, owner: null}); }
     connectObject(...args) {
         const owner = args.pop();
-        for (let i = 0; i < args.length; i += 2)
-            this.handlers.push({signal: args[i], fn: args[i + 1], owner});
+        while (args.length) {
+            const [signal, fn] = args.splice(0, 2);
+            if (typeof args[0] === 'number')
+                args.shift(); // Connect flags.
+            this.handlers.push({signal, fn, owner});
+        }
     }
     disconnectObject(owner) { this.handlers = this.handlers.filter(h => h.owner !== owner); }
     emit(signal, ...args) {
@@ -96,6 +100,7 @@ class Actor extends Emitter {
     show() { this.visible = true; }
     hide() { this.visible = false; }
     is_mapped() { return this.visible; }
+    is_in_clone_paint() { return Boolean(this.cloned); }
     set_pivot_point(x, y) { this.pivot = [x, y]; }
     set_scale(x, y) { this.scale = [x, y]; }
     set_size(w, h) { this.width = w; this.height = h; }
@@ -105,7 +110,12 @@ class Actor extends Emitter {
     navigate_focus() { return false; }
     get_accessible() { return null; }
     // The top bar's text colour, as St would report it for a label.
-    get_theme_node() { return {get_foreground_color: () => ({red: 238, green: 238, blue: 238})}; }
+    get_theme_node() {
+        return {
+            get_foreground_color: () => ({red: 238, green: 238, blue: 238}),
+            get_background_color: () => ({alpha: this.backgroundAlpha ?? 255}),
+        };
+    }
 }
 
 // How St colours text. An St.Label takes its colour from its parents
@@ -264,6 +274,13 @@ class Stage extends Actor {
     grabFocus(actor) { this.key_focus = actor; this.emit('notify::key-focus'); }
 }
 const stage = new Stage({key_focus: null});
+// One view per monitor, at 120 Hz.
+stage.peek_stage_views = () => layoutManager.monitors.map(({x, y, geometry_scale: scale}) => ({
+    get_layout: rect => Object.assign(rect, {x, y}),
+    get_refresh_rate: () => 120,
+    get_scale: () => scale,
+}));
+const windowGroup = new Actor();
 
 const themeContext = Object.assign(new Emitter(), {
     accent: {red: 119, green: 100, blue: 216, alpha: 255},
@@ -273,7 +290,7 @@ const themeContext = Object.assign(new Emitter(), {
 const manager = new WorkspaceManager();
 manager.setWorkspaces([[window()], [window(), window()], [window({skip_taskbar: true})], []]);
 const display = new Emitter();
-globalThis.global = {stage, display, workspace_manager: manager, workspaceManager: manager, get_current_time: () => 1234};
+globalThis.global = {stage, display, window_group: windowGroup, workspace_manager: manager, workspaceManager: manager, get_current_time: () => 1234};
 
 const panel = new Actor();
 panel._leftBox = new Actor();
@@ -305,6 +322,19 @@ const origFinishSwitch = function () {
     this._switchData.monitors.forEach(m => m.destroy());
     this._switchData = null;
 };
+// Set to leave a switch running, for a test to tick by hand.
+let heldSwitch = false;
+class Transition extends Emitter {
+    constructor(from, to) { super(); Object.assign(this, {from, to, elapsed: 0, playing: true, mode: 3}); }
+    get_interval() { return {peek_initial_value: () => this.from, peek_final_value: () => this.to}; }
+    get_actor() { return null; }
+    get_duration() { return this.duration; }
+    set_duration(duration) { this.duration = duration; }
+    set_cubic_bezier_progress() {}
+    get_elapsed_time() { return this.elapsed; }
+    get_progress_mode() { return this.mode; }
+    is_playing() { return this.playing; }
+}
 const wm = {
     scrolled: [],
     handleWorkspaceScroll(event) { this.scrolled.push(event); return 'scroll handled'; },
@@ -319,6 +349,10 @@ const wm = {
                 progress: 0,
                 _container: new Actor({x: 0}),
                 ease_property(prop, target, params) {
+                    if (heldSwitch) {
+                        this.transition = new Transition(this[prop], target);
+                        return;
+                    }
                     this[prop] = 0.5;
                     this.emit(`notify::${prop}`);
                     this[prop] = target;
@@ -327,11 +361,7 @@ const wm = {
                 },
                 get_transition() {
                     assert.ok(!this.destroyed, 'read transition on a disposed monitor group');
-                    return {
-                        set_duration() {},
-                        set_progress_mode() {},
-                        set_cubic_bezier_progress() {},
-                    };
+                    return this.transition ?? null;
                 },
             });
             monitorGroup._workspaceGroups = [0, 2020, 4040].map(x =>
@@ -346,7 +376,7 @@ const wm = {
 };
 const origPrepareSwitch = wm._workspaceAnimation._prepareWorkspaceSwitch;
 const layoutManager = Object.assign(new Emitter(), {
-    primaryIndex: 0, monitors: [{index: 0, width: 1920, height: 1080, geometry_scale: 1}],
+    primaryIndex: 0, monitors: [{index: 0, x: 0, y: 0, width: 1920, height: 1080, geometry_scale: 1}],
 });
 const motionSettings = Object.assign(new Emitter(), {enable_animations: true, slow_down_factor: 1});
 const memoryMonitor = new Emitter();
@@ -357,6 +387,7 @@ class Timeline extends Emitter {
     is_playing() { return this.playing; }
     start() { this.playing = true; }
     stop() { this.playing = false; }
+    get_delta() { return this.delta ?? 0; }
 }
 
 class Effect {
@@ -377,7 +408,11 @@ globalThis.__stubs = {
     Cogl: {BufferBit: {COLOR: 1}, SnippetHook: {FRAGMENT: 0}},
     GLib: {
         get_monotonic_time: () => performance.now() * 1000,
+        PRIORITY_LOW: 300, SOURCE_REMOVE: false, SOURCE_CONTINUE: true,
         idle_add() {}, timeout_add() {}, Source: {remove() {}},
+        // Timers of whole seconds fire at 250 ms past each one.
+        timeout_add_seconds: () => 1,
+        MainContext: {default: () => ({find_source_by_id: () => ({get_ready_time: () => 7_250_000})})},
     },
     Clutter: {
         Effect,
@@ -399,11 +434,12 @@ globalThis.__stubs = {
         KEY_e: 101,
     },
     Gio: {Settings, MemoryMonitor: {dup_default: () => memoryMonitor}},
-    GObject: {registerClass: (klass, maybeKlass) => maybeKlass ?? klass, signals: Symbol('signals'), BindingFlags: {DEFAULT: 0}},
+    GObject: {registerClass: (klass, maybeKlass) => maybeKlass ?? klass, signals: Symbol('signals'), BindingFlags: {DEFAULT: 0}, ConnectFlags: {AFTER: 1}},
     Graphene: {Point: class { constructor(params = {}) { Object.assign(this, params); } }},
     Meta: {
         MotionDirection: {UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3, UP_LEFT: 4, UP_RIGHT: 5, DOWN_LEFT: 6, DOWN_RIGHT: 7},
     },
+    Mtk: {Rectangle: class { constructor(params = {}) { Object.assign(this, params); } }, RegionOverlap: {OUT: 0, IN: 1, PART: 2}},
     Shell: {Stack: Actor},
     St: {
         Settings: {get: () => motionSettings},
@@ -435,6 +471,7 @@ for (const file of ['extension.js', 'workspacesMenu.js', 'model.js']) {
         .replace(/'gi:\/\/(\w+)'/g, "'./gi/$1.js'")
         .replace(/'resource:\/\/\/org\/gnome\/shell\/([\w/.]+)'/g, "'./shell/$1'"));
 }
+const {cubicBezier} = await import(pathToFileURL(join(root, 'model.js')).href);
 const {default: WorkspaceBarExtension} = await import(pathToFileURL(join(dir, 'extension.js')).href);
 
 // ---- The tests ---------------------------------------------------------------
@@ -680,6 +717,7 @@ test('changing content is sampled during fast travel and refreshed on a scene ch
         monitor.emit('notify::progress');
         monitor.timeline.emit('new-frame');
         const effect = actor.effect;
+        assert.equal(effect.phase, 0);
         const pipeline = {set_uniform_1f() {}, set_color() {}};
         const draw = {pipeline};
         const frame = {
@@ -708,8 +746,188 @@ test('changing content is sampled during fast travel and refreshed on a scene ch
         assert.deepEqual(paint(0), ['source', 'tail', pipeline]);
         effect.setTrail(2, 0);
         assert.deepEqual(paint(ACTOR_DIRTY), ['source', pipeline]);
+        time += 8000;
+        effect.minor = true;
+        assert.deepEqual(paint(ACTOR_DIRTY), [pipeline], 'a mostly hidden workspace can wait its turn');
+        effect.phase = 32000 - time % 32000;
+        assert.deepEqual(paint(0), ['source', pipeline], 'another workspace has its turn at another time');
         effect.setTrail(0, 0);
         assert.deepEqual(paint(0), [actor]);
+    } finally {
+        controller._finishWorkspaceSwitch(controller._switchData);
+    }
+});
+
+test('the desktop is not drawn underneath an opaque slide', () => {
+    const controller = wm._workspaceAnimation;
+    const displays = layoutManager.monitors;
+    const draws = clip => {
+        const node = new PaintNode();
+        windowGroup.effect.vfunc_paint(node, {get_redraw_clip: () => clip}, 0);
+        return node.children.length > 0;
+    };
+    const begin = () => {
+        controller._switchWorkspaceBegin({}, 0);
+        return Object.assign(controller._switchData.monitors[0], {mapped: true});
+    };
+    try {
+        let scene = begin();
+        assert.equal(draws(null), false);
+        scene.opacity = 254;
+        assert.equal(draws(null), true, 'something shows through a scene that fades');
+        scene.opacity = 255;
+        windowGroup.cloned = true;
+        assert.equal(draws(null), true, 'the magnifier shows the desktop elsewhere');
+        windowGroup.cloned = false;
+        scene.mapped = false;
+        assert.equal(draws(null), true);
+        controller._finishWorkspaceSwitch(controller._switchData);
+        assert.ok(!windowGroup.effect);
+
+        // With workspaces only on the primary display, the others stay live.
+        layoutManager.monitors = [...displays, {index: 1, x: 1920, y: 0, width: 1920, height: 1080, geometry_scale: 1}];
+        begin();
+        const clip = overlap => ({contains_rectangle: ({x}) => (assert.equal(x, 1920), overlap)});
+        assert.equal(draws(clip(0)), false);
+        assert.equal(draws(clip(2)), true);
+        assert.equal(draws(null), true);
+        layoutManager.emit('monitors-changed');
+        assert.ok(!windowGroup.effect);
+        controller._finishWorkspaceSwitch(controller._switchData);
+        layoutManager.monitors = displays;
+
+        // A theme decides how the space between two workspaces looks.
+        {
+            const node = Actor.prototype.get_theme_node;
+            Actor.prototype.get_theme_node = () => ({get_background_color: () => ({alpha: 200})});
+            try {
+                begin();
+                assert.ok(!windowGroup.effect);
+            } finally {
+                Actor.prototype.get_theme_node = node;
+            }
+        }
+    } finally {
+        layoutManager.monitors = displays;
+        if (controller._switchData)
+            controller._finishWorkspaceSwitch(controller._switchData);
+    }
+});
+
+test('a monitor paces the slide by its own refreshes', t => {
+    let time = 1000000;
+    t.mock.method(globalThis.__stubs.GLib, 'get_monotonic_time', () => time);
+    const controller = wm._workspaceAnimation;
+    heldSwitch = true;
+    try {
+        controller.animateSwitch(0, 1, 3, () => {});
+        const monitor = controller._switchData.monitors[0];
+        const {transition, timeline} = monitor;
+        assert.equal(transition.duration, 360);
+        // Shell's transition, with the steps Clutter gives it at 120 Hz.
+        const shellTick = elapsed => {
+            transition.elapsed = elapsed;
+            monitor.progress = 0.5;
+            transition.emit('new-frame');
+        };
+        const tick = delta => {
+            time += 8333;
+            Object.assign(timeline, {delta});
+            timeline.emit('new-frame');
+        };
+        monitor.emit('notify::progress');
+        shellTick(0);
+        assert.equal(monitor.progress, 0.5, 'Shell places the scene until the display has ticked');
+        time += 2000;
+        const curve = cubicBezier(0.28, 0.08, 0.20, 1);
+        const starts = [0, 8, 8, 9, 8, 8, 9, 8, 8, 9];
+        starts.forEach((delta, frame) => {
+            tick(delta);
+            const expected = curve((10.333 + frame * 1000 / 120) / 360);
+            assert.ok(Math.abs(monitor.progress - expected) < 1e-4,
+                `frame ${frame} is at ${monitor.progress}, not ${expected}`);
+            const placed = monitor.progress;
+            shellTick(10 * frame);
+            assert.equal(monitor.progress, placed, 'the shared clock does not move this display');
+        });
+        shellTick(360);
+        assert.equal(monitor.progress, 0.5, 'Shell ends the switch');
+
+        transition.playing = false;
+        monitor.progress = 0.25;
+        tick(8);
+        shellTick(100);
+        assert.equal(monitor.progress, 0.5, 'a paused transition is left alone');
+        assert.deepEqual(transition.handlers, []);
+    } finally {
+        heldSwitch = false;
+        controller._finishWorkspaceSwitch(controller._switchData);
+    }
+});
+
+test('the memory clean-up waits for a slide that it would interrupt', t => {
+    const {GLib} = globalThis.__stubs;
+    let time = 20_100_000; // 150 ms before the point at which its timer fires.
+    let timer, busy;
+    t.mock.method(GLib, 'get_monotonic_time', () => time);
+    t.mock.method(GLib, 'timeout_add', (priority, ms, cb) => {
+        assert.equal(priority, GLib.PRIORITY_LOW - 1);
+        timer = {ms, cb};
+        return 7;
+    });
+    t.mock.method(GLib, 'idle_add', (priority, cb) => {
+        if (priority === GLib.PRIORITY_LOW - 1)
+            busy = cb;
+        return 8;
+    });
+    const controller = wm._workspaceAnimation;
+    controller._switchWorkspaceBegin({}, 0);
+    const monitor = controller._switchData.monitors[0];
+    const move = () => {
+        monitor._container.x -= 100;
+        monitor.emit('notify::progress');
+        monitor.timeline.emit('new-frame');
+    };
+    try {
+        move();
+        assert.equal(timer.ms, 148);
+        time += 148_000;
+        move();
+        assert.equal(timer.cb(), GLib.SOURCE_REMOVE);
+        assert.equal(busy(), GLib.SOURCE_CONTINUE);
+        time += 30_000;
+        move();
+        time += 30_000;
+        assert.equal(busy(), GLib.SOURCE_CONTINUE);
+        time += 11_000;
+        assert.equal(busy(), GLib.SOURCE_REMOVE, 'the slide is over');
+        move();
+        assert.equal(timer.ms, 929, 'the next slide watches the next second');
+        time += 929_000;
+        timer.cb();
+        time += 590_000;
+        move();
+        assert.equal(busy(), GLib.SOURCE_CONTINUE);
+        time += 20_000;
+        move();
+        assert.equal(busy(), GLib.SOURCE_REMOVE, 'a slow swipe gives way');
+    } finally {
+        controller._finishWorkspaceSwitch(controller._switchData);
+    }
+});
+
+test('a released swipe eases out on its own display', t => {
+    let time = 5000000;
+    t.mock.method(globalThis.__stubs.GLib, 'get_monotonic_time', () => time);
+    const controller = wm._workspaceAnimation;
+    controller._switchWorkspaceBegin({}, 0);
+    const monitor = controller._switchData.monitors[0];
+    try {
+        monitor.emit('notify::progress');
+        monitor.transition = Object.assign(new Transition(0.4, 1), {duration: 200, elapsed: 8, mode: 2});
+        time += 8333;
+        monitor.timeline.emit('new-frame');
+        assert.ok(Math.abs(monitor.progress - (0.4 + 0.6 * (1 - 0.96 ** 3))) < 1e-9);
     } finally {
         controller._finishWorkspaceSwitch(controller._switchData);
     }
@@ -724,7 +942,8 @@ test('two cleared render targets survive idle and are retired on memory pressure
         return nextId;
     };
     t.mock.method(GLib, 'idle_add', (_priority, cb) => schedule(cb));
-    t.mock.method(GLib, 'timeout_add', (_priority, _ms, cb) => schedule(cb));
+    t.mock.method(GLib, 'timeout_add', (priority, _ms, cb) =>
+        priority === GLib.PRIORITY_LOW - 1 ? 0 : schedule(cb)); // Not the pause guard's.
     t.mock.method(GLib.Source, 'remove', id => callbacks.delete(id));
     const run = id => {
         const cb = callbacks.get(id);
@@ -853,7 +1072,9 @@ test('disabling during a swipe removes each effect and leaves the native scene i
     monitor.emit('notify::progress');
     monitor.timeline.emit('new-frame');
     assert.ok(monitor._workspaceGroups[0].effect);
+    assert.ok(windowGroup.effect);
     extension.disable();
+    assert.ok(!windowGroup.effect, 'the desktop must come back');
     assert.ok(monitor._workspaceGroups.every(g => !g.effect));
     assert.deepEqual(monitor.children, scene);
     assert.ok(!monitor.timeline.is_playing());
