@@ -4,6 +4,7 @@ All notable changes to Workspace Bar are documented here.
 
 ## Unreleased
 
+- The package recommends `norvi-archive-keyring`, names NorviTech as its maintainer and links the repository under its current address.
 - Games, video and regular windows share the full-distance 360 ms workspace scroll. The directional trail follows an 8 ms exposure up to 28 logical pixels and clears at rest.
 - Wide trails reuse a GPU texture filtered along the direction of travel. Leading detail stays at native resolution. Quickly moving workspaces refresh changing contents about 30 times per second while their positions follow the display refresh rate.
 - The compositor prepares empty render targets between switches and releases them when displays change, animations turn off, or the system signals memory pressure.

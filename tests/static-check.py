@@ -30,7 +30,7 @@ def read(name):
     return (ROOT / name).read_text()
 
 check(meta["uuid"] == UUID, f"metadata uuid is {meta['uuid']}, not {UUID}")
-check(meta.get("url") == "https://github.com/spencercnorton/workspace-bar", "url is not the public repository")
+check(meta.get("url") == "https://github.com/spencernorton/workspace-bar", "url is not the public repository")
 check(meta["shell-version"] == ["50"], "shell-version must be GNOME Shell 50 alone")
 check(isinstance(meta.get("version"), int), "version is not an integer")
 check(re.fullmatch(r"\d+\.\d+\.\d+", meta.get("version-name", "")), "version-name is not X.Y.Z")
