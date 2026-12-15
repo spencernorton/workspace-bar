@@ -1,10 +1,10 @@
 Source: gnome-shell-extension-workspace-bar
 Section: gnome
 Priority: optional
-Maintainer: Norvi <apt@globalentry.systems>
+Maintainer: NorviTech <apt@globalentry.systems>
 Build-Depends: debhelper-compat (= 13)
 Standards-Version: 4.7.2
-Homepage: https://github.com/spencercnorton/workspace-bar
+Homepage: https://github.com/spencernorton/workspace-bar
 Rules-Requires-Root: no
 
 Package: gnome-shell-extension-workspace-bar
@@ -13,6 +13,7 @@ Depends:
  ${misc:Depends},
  gnome-shell (>= 50~),
  gnome-shell (<< 51~)
+Recommends: norvi-archive-keyring
 Description: GNOME Shell extension: named workspace buttons in the top bar
  Shows a button for every workspace in the top bar, in place of the
  Activities button, labelled with the workspace names from GNOME's own
