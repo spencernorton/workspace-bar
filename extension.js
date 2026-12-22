@@ -651,6 +651,8 @@ function trackMonitorMotion(monitor, bar, tracks, frames, pauseGuard) {
             for (const group of groups)
                 group.effect?.release();
             tracks.delete(monitor);
+            if (!tracks.size)
+                pauseGuard.destroy();
         }, bar);
     tracks.set(monitor, {follow, stop() {
         unfollow();

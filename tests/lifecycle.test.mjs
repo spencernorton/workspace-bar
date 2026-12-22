@@ -922,6 +922,27 @@ test('the memory clean-up waits for a slide that it would interrupt', t => {
     }
 });
 
+test('the memory clean-up stops waiting as soon as a slide ends', t => {
+    const {GLib} = globalThis.__stubs;
+    const pending = new Set();
+    let id = 70;
+    t.mock.method(GLib, 'timeout_add', () => {
+        pending.add(++id);
+        return id;
+    });
+    t.mock.method(GLib.Source, 'remove', source => pending.delete(source));
+
+    const controller = wm._workspaceAnimation;
+    controller._switchWorkspaceBegin({}, 0);
+    const [monitor] = controller._switchData.monitors;
+    monitor._container.x -= 100;
+    monitor.emit('notify::progress');
+    monitor.timeline.emit('new-frame');
+    assert.equal(pending.size, 1);
+    controller._finishWorkspaceSwitch(controller._switchData);
+    assert.equal(pending.size, 0);
+});
+
 test('a released swipe eases out on its own display', t => {
     let time = 5000000;
     t.mock.method(globalThis.__stubs.GLib, 'get_monotonic_time', () => time);
